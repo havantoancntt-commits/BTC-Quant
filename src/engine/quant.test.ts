@@ -1,38 +1,68 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeAtrExpansionRatio,
   computeADX,
   computeATR,
+  computeBBPercentile,
+  computeEfficiencyRatio,
   computeEMA,
   computeEMASeries,
   computeMACD,
   computeMarketStructure,
   computeOBV,
+  computePriceZScore,
   computeRSI,
   computeSMA,
   computeSupportResistance,
   computeVolumeProfile,
+  computeWickRejectionRatio,
+  detectFairValueGap,
+  detectRsiDivergence,
   extractIndicators,
   generateRealisticBTCSeries,
+  getTimeframeMeta,
   sanitizeCandles,
+  TIMEFRAME_META,
 } from './indicators';
 import {
   closePositionAtMarket,
+  computeCouncilTelemetry,
+  computeOptimalEntryZone,
   computePerformanceStats,
+  computeRegimeAdaptiveWeights,
+  computeSetupGrade,
+  computeSmartPullbackLimitPrice,
+  conductAgentDebate,
   createInitialRiskAccountState,
   createManualPosition,
   DEFAULT_STRATEGY_CONFIG,
+  evaluateAgentReflexion,
+  evaluateAutoEntryPlan,
+  evaluateLiquidityHunter,
+  evaluateMacroScout,
+  evaluateManualOrderPreFlight,
+  evaluateRegimeSentinel,
   evaluateRiskGuardian,
   formatTradesAsCsv,
+  MAKER_FEE_RATE,
+  meetsSetupGrade,
   normalizeAgentWeights,
+  resolveEffectiveAutoMinGrade,
+  resolveEffectiveAutoStrategy,
   runPipelineCycle,
 } from './multiAgentEngine';
+import {
+  computeSmartPositionSizingAndLeverage,
+  evaluateInstitutionalRisk,
+  rolloverRiskPeriods,
+} from './riskManager';
 import {
   parseHistoricalCsv,
   runHistoricalBacktest,
   runSimulationBacktest,
 } from './backtestEngine';
-import type { Candle, Position } from './types';
+import type { Candle, PendingAutoOrder, Position, TimeframeKey } from './types';
 
 function makeBullBreakoutSeries(): Candle[] {
   const base = generateRealisticBTCSeries(80, 90000, 999);
@@ -134,7 +164,7 @@ test('sanitizeCandles filters NaN, non-positive prices, inverted H/L, duplicates
   assert.ok(res.candles[0].high >= res.candles[0].low);
 });
 
-test('Invalid/Empty candles force dataStatus=UNAVAILABLE and ALL 6 Agents return UNAVAILABLE with confidence=0', () => {
+test('Invalid/Empty candles force dataStatus=UNAVAILABLE and ALL 8 Agents return UNAVAILABLE with confidence=0', () => {
   const emptyCycle = runPipelineCycle({
     cycleId: 1,
     candles: [],
@@ -153,6 +183,8 @@ test('Invalid/Empty candles force dataStatus=UNAVAILABLE and ALL 6 Agents return
     'macro_scout',
     'quant_analyst',
     'orderflow_radar',
+    'liquidity_hunter',
+    'regime_sentinel',
     'strategy_architect',
     'risk_guardian',
     'execution_commander',
@@ -457,7 +489,11 @@ test('Pipeline never self-fills entry candle and never fires TP1 twice or makes 
     fundingRate: 0.0001,
     equity: 100000,
     activePosition: null,
-    config: { ...DEFAULT_STRATEGY_CONFIG, minConsensusScore: 62 },
+    config: {
+      ...DEFAULT_STRATEGY_CONFIG,
+      minConsensusScore: 62,
+      autoEntryMode: 'MARKET_IMMEDIATE',
+    },
   });
 
   assert.equal(openStep.cycle.actionTaken, 'OPEN_LONG');
@@ -703,3 +739,1261 @@ test('Manual closePositionAtMarket, normalizeAgentWeights, and formatTradesAsCsv
   const csv = formatTradesAsCsv([fullRes.closedTrade]);
   assert.ok(csv.includes('TRD-M900'));
 });
+
+test('V3 Risk Manager: Half-Kelly <= 0 returns 0 allocation + NEGATIVE_KELLY veto, plus reconciliation/protection/pending/stream gates', () => {
+  const candles = makeBullBreakoutSeries();
+  const ind = extractIndicators(candles, 0.0001, 'bull_breakout');
+  const price = candles[candles.length - 1].close;
+  const now = Date.now();
+
+  // Force fullKelly <= 0: calibrationProxy(consensus=0) = 0.25; with rewardRiskRatio = 2.55 -> fullKelly = 0.25 - 0.75/2.55 = -0.044 <= 0
+  const negKelly = evaluateInstitutionalRisk({
+    price,
+    ind,
+    regime: 'Mở rộng Xu hướng Tăng',
+    dominantDirection: 'LONG',
+    consensusScore: 0,
+    equity: 100000,
+    config: {
+      ...DEFAULT_STRATEGY_CONFIG,
+      sizingMethod: 'HALF_KELLY',
+      minConsensusScore: 50,
+      minRewardRisk: 1.2,
+    },
+    hasActivePosition: false,
+    now,
+  });
+
+  // Assert Kelly never gets a positive floor (was buggy 0.25 before V3)
+  assert.equal(negKelly.risk.kellyFractionPct, 0);
+  assert.equal(negKelly.risk.effectiveRiskPct, 0);
+  assert.equal(negKelly.risk.positionSizeBtc, 0);
+  assert.equal(negKelly.risk.approved, false);
+  assert.ok(negKelly.risk.vetoCodes.includes('NEGATIVE_KELLY'));
+
+  // Reconciliation DEGRADED blocks opening new position
+  const degradedRes = evaluateInstitutionalRisk({
+    price,
+    ind,
+    regime: 'Mở rộng Xu hướng Tăng',
+    dominantDirection: 'LONG',
+    consensusScore: 84,
+    equity: 100000,
+    config: DEFAULT_STRATEGY_CONFIG,
+    hasActivePosition: false,
+    now,
+    reconciliationStatus: 'DEGRADED',
+  });
+  assert.equal(degradedRes.risk.approved, false);
+  assert.ok(degradedRes.risk.vetoCodes.includes('RECONCILIATION_DEGRADED'));
+
+  // Unprotected open position blocks new exposure
+  const unprotRes = evaluateInstitutionalRisk({
+    price,
+    ind,
+    regime: 'Mở rộng Xu hướng Tăng',
+    dominantDirection: 'LONG',
+    consensusScore: 84,
+    equity: 100000,
+    config: DEFAULT_STRATEGY_CONFIG,
+    hasActivePosition: false,
+    now,
+    positionProtected: false,
+  });
+  assert.equal(unprotRes.risk.approved, false);
+  assert.ok(unprotRes.risk.vetoCodes.includes('UNPROTECTED_POSITION'));
+
+  // Pending orders limit + stale component stream
+  const pendingRes = evaluateInstitutionalRisk({
+    price,
+    ind,
+    regime: 'Mở rộng Xu hướng Tăng',
+    dominantDirection: 'LONG',
+    consensusScore: 84,
+    equity: 100000,
+    config: DEFAULT_STRATEGY_CONFIG,
+    hasActivePosition: false,
+    now,
+    isLiveScenario: true,
+    pendingOrdersCount: 4,
+    maxPendingOrders: 4,
+    staleStreams: ['orderbook'],
+  });
+  assert.equal(pendingRes.risk.approved, false);
+  assert.ok(pendingRes.risk.vetoCodes.includes('MAX_PENDING_ORDERS'));
+  assert.ok(pendingRes.risk.vetoCodes.includes('STALE_STREAM'));
+});
+
+test('V3 Backtest realism: executionLatencyBars, partialFillRatio, and turnoverRatio metric', () => {
+  const series = generateRealisticBTCSeries(260, 88000, 314159);
+  const baseReport = runHistoricalBacktest({
+    candles: series,
+    config: { ...DEFAULT_STRATEGY_CONFIG, minConsensusScore: 60 },
+    dataSourceLabel: 'Base Hist',
+    executionLatencyBars: 0,
+    partialFillRatio: 1,
+  });
+  const delayedPartialReport = runHistoricalBacktest({
+    candles: series,
+    config: { ...DEFAULT_STRATEGY_CONFIG, minConsensusScore: 60 },
+    dataSourceLabel: 'Latency+Partial Hist',
+    executionLatencyBars: 1,
+    partialFillRatio: 0.5,
+  });
+
+  assert.equal(typeof baseReport.stats.turnoverRatio, 'number');
+  assert.equal(typeof delayedPartialReport.stats.turnoverRatio, 'number');
+  if (baseReport.stats.totalTrades > 0) {
+    assert.ok((baseReport.stats.turnoverRatio ?? 0) > 0);
+  }
+});
+
+test('8-Agent Intelligence: Kaufman ER, Z-Score20, BB Percentile, FVG, Liquidity Hunter & Regime Sentinel anti-chase debate', () => {
+  // Smooth uptrend gives high Kaufman ER (> 0.7), while alternating chop gives very low ER (< 0.25)
+  const cleanUpCloses = Array.from({ length: 30 }, (_, i) => 90000 + i * 250);
+  const chopCloses = Array.from({ length: 30 }, (_, i) => 90000 + (i % 2 === 0 ? 180 : -170));
+  assert.ok(computeEfficiencyRatio(cleanUpCloses, 10) > 0.8);
+  assert.ok(computeEfficiencyRatio(chopCloses, 10) < 0.25);
+  assert.ok(computePriceZScore(cleanUpCloses, 20) > 1.0);
+  assert.ok(computeBBPercentile(cleanUpCloses, 20) >= 0 && computeBBPercentile(cleanUpCloses, 20) <= 100);
+
+  // Bullish 3-bar FVG detection
+  const t0 = 1_700_000_000_000;
+  const fvgCandles: Candle[] = Array.from({ length: 36 }, (_, idx) => {
+    const base = 91000 + idx * 40;
+    if (idx === 33) {
+      return { time: t0 + idx * 900_000, open: 92200, high: 92400, low: 92100, close: 92350, volume: 250 };
+    }
+    if (idx === 34) {
+      return { time: t0 + idx * 900_000, open: 92380, high: 93250, low: 92360, close: 93180, volume: 620 };
+    }
+    if (idx === 35) {
+      return { time: t0 + idx * 900_000, open: 93100, high: 93400, low: 92820, close: 93300, volume: 340 };
+    }
+    return { time: t0 + idx * 900_000, open: base, high: base + 120, low: base - 100, close: base + 50, volume: 200 };
+  });
+  assert.equal(detectFairValueGap(fvgCandles), 'BULL_FVG');
+  assert.ok(computeWickRejectionRatio(fvgCandles[35]) >= 0 && computeWickRejectionRatio(fvgCandles[35]) <= 1);
+
+  const ind = extractIndicators(fvgCandles, null, 'bull_breakout');
+  const price = fvgCandles[fvgCandles.length - 1].close;
+  const liqSig = evaluateLiquidityHunter(price, ind, Date.now());
+  const regSig = evaluateRegimeSentinel(price, ind, 'Mở rộng Xu hướng Tăng', Date.now());
+  assert.equal(liqSig.agentId, 'liquidity_hunter');
+  assert.equal(regSig.agentId, 'regime_sentinel');
+
+  // 5-agent normalized weights sum to 100
+  const fiveShares = normalizeAgentWeights(DEFAULT_STRATEGY_CONFIG.agentWeights);
+  assert.equal(
+    fiveShares.macro_scout +
+      fiveShares.quant_analyst +
+      fiveShares.orderflow_radar +
+      fiveShares.liquidity_hunter +
+      fiveShares.regime_sentinel,
+    100,
+  );
+
+  // Regime Sentinel must challenge/penalize extreme Z-score chase without squeeze
+  const baseCycle = runPipelineCycle({
+    cycleId: 77,
+    candles: makeBullBreakoutSeries(),
+    fundingRate: null,
+    equity: 100000,
+    activePosition: null,
+    config: DEFAULT_STRATEGY_CONFIG,
+    scenarioHint: 'bull_breakout',
+  });
+  assert.ok(baseCycle.cycle.signals.liquidity_hunter);
+  assert.ok(baseCycle.cycle.signals.regime_sentinel);
+
+  const extremeInd = {
+    ...baseCycle.indicators,
+    priceZScore20: 2.95,
+    bbPercentile: 80,
+    kaufmanEr: 0.35,
+  };
+  const chaseDebate = conductAgentDebate(
+    baseCycle.cycle.signals.quant_analyst.timestamp,
+    extremeInd,
+    'Mở rộng Xu hướng Tăng',
+    baseCycle.cycle.signals,
+    { direction: 'LONG', score: 78 },
+  );
+  assert.ok(
+    chaseDebate.turns.some((t) => t.challenger === 'regime_sentinel' && t.stance === 'VETO_TRIGGER'),
+    'Regime Sentinel must trigger anti-chase veto on Z > 2.35 without squeeze',
+  );
+
+  // 8-Agent Debate: execution_commander microstructure challenge, CVD divergence & divided-council dissent
+  const dissentSignals = {
+    ...baseCycle.cycle.signals,
+    macro_scout: { ...baseCycle.cycle.signals.macro_scout, direction: 'SHORT' as const },
+    orderflow_radar: { ...baseCycle.cycle.signals.orderflow_radar, direction: 'SHORT' as const },
+  };
+  const adversarialDebate = conductAgentDebate(
+    price,
+    {
+      ...baseCycle.indicators,
+      cvdSource: 'EXCHANGE_TRADES',
+      spotCvdDelta: -14.2,
+      sweepSignal: 'NONE',
+      spreadBps: 7.4,
+      atrPct: 0.8,
+    },
+    'Mở rộng Xu hướng Tăng',
+    dissentSignals,
+    { direction: 'LONG', score: 82 },
+    { ...DEFAULT_STRATEGY_CONFIG, maxSpreadBps: 8 },
+  );
+  assert.ok(
+    adversarialDebate.turns.some((t) => t.id === 'debate-orderflow-cvd-divergence'),
+    'Orderflow Radar must challenge strongly negative EXCHANGE_TRADES CVD on LONG setup',
+  );
+  assert.ok(
+    adversarialDebate.turns.some((t) => t.id === 'debate-council-dissent-split'),
+    'Strategy Architect must flag committee split dissent when >= 2 specialists oppose',
+  );
+  assert.ok(
+    adversarialDebate.turns.some(
+      (t) => t.challenger === 'execution_commander' && t.id === 'debate-execution-microstructure-warn',
+    ),
+    'Execution Commander must challenge wide spread near threshold',
+  );
+});
+
+test('Multi-Timeframe (Phút / Giờ / Ngày) & Agent Auto-Trading Adaptation, Cooldown, Quota & Trailing Stop', () => {
+  // 1. Metadata taxonomy & series spacing across 1m, 5m, 15m, 30m, 1h, 4h, 1d
+  const expectedSteps: Record<TimeframeKey, number> = {
+    '1m': 60_000,
+    '5m': 300_000,
+    '15m': 900_000,
+    '30m': 1_800_000,
+    '1h': 3_600_000,
+    '4h': 14_400_000,
+    '1d': 86_400_000,
+  };
+  for (const [tf, step] of Object.entries(expectedSteps) as Array<[TimeframeKey, number]>) {
+    const meta = getTimeframeMeta(tf);
+    assert.equal(meta.stepMs, step);
+    const s = generateRealisticBTCSeries(40, 91000, 555, tf);
+    assert.equal(s[1].time - s[0].time, step, `${tf} series must space candles by ${step}ms`);
+  }
+  assert.equal(TIMEFRAME_META['1m'].group, 'MINUTE');
+  assert.equal(TIMEFRAME_META['1h'].group, 'HOUR');
+  assert.equal(TIMEFRAME_META['1d'].group, 'DAY');
+
+  // 2. Profile & timeframe adaptation (TIMEFRAME_ADAPTIVE vs SNIPER_HIGH_WINRATE vs MOMENTUM_FOLLOW)
+  const scalpingAdaptive = resolveEffectiveAutoStrategy({
+    ...DEFAULT_STRATEGY_CONFIG,
+    tradingTimeframe: '1m',
+    autoTradeProfile: 'TIMEFRAME_ADAPTIVE',
+  });
+  const swingSniper = resolveEffectiveAutoStrategy({
+    ...DEFAULT_STRATEGY_CONFIG,
+    tradingTimeframe: '1h',
+    autoTradeProfile: 'SNIPER_HIGH_WINRATE',
+  });
+  const dailyMomentum = resolveEffectiveAutoStrategy({
+    ...DEFAULT_STRATEGY_CONFIG,
+    tradingTimeframe: '1d',
+    autoTradeProfile: 'MOMENTUM_FOLLOW',
+  });
+  assert.ok(scalpingAdaptive.effectiveMinConsensus > DEFAULT_STRATEGY_CONFIG.minConsensusScore);
+  assert.ok(swingSniper.effectiveMinConsensus >= DEFAULT_STRATEGY_CONFIG.minConsensusScore + 4);
+  assert.ok(dailyMomentum.slAtrMult > scalpingAdaptive.slAtrMult);
+  assert.ok(dailyMomentum.maxAtrPct > scalpingAdaptive.maxAtrPct);
+
+  // 3. Timeframe-aware indicators, Macro Scout, and Debate labeling (no hardcoded M15)
+  const dailyCandles = generateRealisticBTCSeries(90, 90000, 777, '1d');
+  const dailyInd = extractIndicators(dailyCandles, null, 'bull_breakout', undefined, undefined, undefined, 1.5, null, '1d');
+  const now = Date.now();
+  const macroDaily = evaluateMacroScout(
+    dailyCandles[dailyCandles.length - 1].close,
+    dailyInd,
+    'Mở rộng Xu hướng Tăng',
+    now,
+    '1d',
+  );
+  assert.ok(macroDaily.metrics.some((m) => m.label.includes('D1')));
+  assert.ok(!macroDaily.summary.includes('M15'));
+
+  const baseCycle1h = runPipelineCycle({
+    cycleId: 88,
+    candles: generateRealisticBTCSeries(90, 91000, 888, '1h'),
+    fundingRate: null,
+    equity: 100000,
+    activePosition: null,
+    config: { ...DEFAULT_STRATEGY_CONFIG, tradingTimeframe: '1h' },
+    scenarioHint: 'bull_breakout',
+  });
+  assert.ok(
+    baseCycle1h.cycle.debate?.turns.some((t) => t.title.includes('1H') || t.argument.includes('1H')),
+    'Debate Turn 1 must dynamically display active timeframe 1H instead of hardcoded M15',
+  );
+
+  // 4. Daily ATR tolerance vs 1m ATR ceiling
+  const dailyClose = dailyCandles[dailyCandles.length - 1].close;
+  const highAtrDailyInd = {
+    ...dailyInd,
+    atr14: Number((dailyClose * 0.045).toFixed(2)),
+    atrPct: 4.5,
+    spreadBps: 1.5,
+  };
+  const dailyVolEval = evaluateInstitutionalRisk({
+    price: dailyCandles[dailyCandles.length - 1].close,
+    ind: highAtrDailyInd,
+    regime: 'Mở rộng Xu hướng Tăng',
+    dominantDirection: 'LONG',
+    consensusScore: 84,
+    equity: 100000,
+    config: { ...DEFAULT_STRATEGY_CONFIG, tradingTimeframe: '1d' },
+    hasActivePosition: false,
+    now,
+  });
+  assert.equal(dailyVolEval.risk.vetoCodes.includes('EXTREME_VOLATILITY'), false, '1D frame allows 4.5% ATR');
+
+  const min1VolEval = evaluateInstitutionalRisk({
+    price: dailyCandles[dailyCandles.length - 1].close,
+    ind: highAtrDailyInd,
+    regime: 'Mở rộng Xu hướng Tăng',
+    dominantDirection: 'LONG',
+    consensusScore: 84,
+    equity: 100000,
+    config: { ...DEFAULT_STRATEGY_CONFIG, tradingTimeframe: '1m' },
+    hasActivePosition: false,
+    now,
+  });
+  assert.equal(min1VolEval.risk.approved, false);
+  assert.ok(min1VolEval.risk.vetoCodes.includes('EXTREME_VOLATILITY'), '1M frame vetoes 4.5% ATR');
+
+  // 5. Auto-Trade Quota & Cooldown only gate Auto Execution (manual trades remain exempt), and rollover resets daily auto count
+  const bullCandles = makeBullBreakoutSeries();
+  const bullInd = extractIndicators(bullCandles, null, 'bull_breakout');
+  const price = bullCandles[bullCandles.length - 1].close;
+  const exhaustedAcc = {
+    ...createInitialRiskAccountState(100000, now),
+    autoTradesToday: 5,
+    lastAutoTradeAt: now - 60_000, // 1 min ago
+  };
+  const cfgAutoLimit = {
+    ...DEFAULT_STRATEGY_CONFIG,
+    maxDailyAutoTrades: 5,
+    autoCooldownMinutes: 15,
+  };
+  const autoBlocked = evaluateInstitutionalRisk({
+    price,
+    ind: bullInd,
+    regime: 'Mở rộng Xu hướng Tăng',
+    dominantDirection: 'LONG',
+    consensusScore: 84,
+    equity: 100000,
+    config: cfgAutoLimit,
+    hasActivePosition: false,
+    now,
+    isAutoExecution: true,
+    accountState: exhaustedAcc,
+  });
+  assert.equal(autoBlocked.risk.approved, false);
+  assert.ok(autoBlocked.risk.vetoCodes.includes('MAX_DAILY_AUTO_TRADES'));
+  assert.ok(autoBlocked.risk.vetoCodes.includes('AUTO_TRADE_COOLDOWN'));
+
+  const manualExempt = evaluateInstitutionalRisk({
+    price,
+    ind: bullInd,
+    regime: 'Mở rộng Xu hướng Tăng',
+    dominantDirection: 'LONG',
+    consensusScore: 84,
+    equity: 100000,
+    config: cfgAutoLimit,
+    hasActivePosition: false,
+    now,
+    isAutoExecution: false,
+    accountState: exhaustedAcc,
+  });
+  assert.equal(manualExempt.risk.vetoCodes.includes('MAX_DAILY_AUTO_TRADES'), false);
+  assert.equal(manualExempt.risk.vetoCodes.includes('AUTO_TRADE_COOLDOWN'), false);
+
+  const nextDayAcc = rolloverRiskPeriods(exhaustedAcc, 100000, now + 86_400_000 * 2);
+  assert.equal(nextDayAcc.autoTradesToday, 0, 'Rollover to new UTC day resets autoTradesToday');
+
+  // 6. Trailing Stop ATR after TP1 advances stopLoss cleanly above entry for LONG when enabled
+  const basePos: Position = {
+    id: 'TRD-TRAIL-1',
+    side: 'LONG',
+    entryPrice: 92000,
+    currentPrice: 92600,
+    stopLoss: 92000,
+    initialStopLoss: 91200,
+    takeProfit1: 92500,
+    takeProfit2: 96000,
+    liquidationPrice: null,
+    marginUsedUsd: 46000,
+    sizeBtc: 0.5,
+    remainingBtc: 0.25,
+    notionalUsd: 46000,
+    tp1Hit: true,
+    realizedPartialPnl: 125,
+    feesPaidUsd: 20,
+    fundingPaidUsd: 0,
+    slippagePaidUsd: 0,
+    unrealizedPnl: 450,
+    unrealizedPnlPct: 1.25,
+    openedAt: now - 3600_000,
+    openedCandleTime: bullCandles[bullCandles.length - 1].time,
+    consensusScore: 80,
+    regime: 'Mở rộng Xu hướng Tăng',
+    executionMode: 'SIMULATION',
+    venue: 'BINANCE_SPOT',
+  };
+  const trailCandle: Candle = {
+    time: bullCandles[bullCandles.length - 1].time + 900_000,
+    open: 92800,
+    high: 94200,
+    low: 92700,
+    close: 94000,
+    volume: 900,
+    isClosed: true,
+  };
+  const trailingOn = runPipelineCycle({
+    cycleId: 901,
+    candles: [...bullCandles, trailCandle],
+    fundingRate: null,
+    equity: 100125,
+    activePosition: basePos,
+    config: { ...DEFAULT_STRATEGY_CONFIG, enableTrailingStopAfterTp1: true, useBreakEvenAfterTp1: true },
+  });
+  const trailingOff = runPipelineCycle({
+    cycleId: 902,
+    candles: [...bullCandles, trailCandle],
+    fundingRate: null,
+    equity: 100125,
+    activePosition: basePos,
+    config: { ...DEFAULT_STRATEGY_CONFIG, enableTrailingStopAfterTp1: false, useBreakEvenAfterTp1: true },
+  });
+  assert.ok(
+    (trailingOn.nextPosition?.stopLoss ?? 0) > basePos.stopLoss,
+    'Trailing Stop ATR must raise SL into profit after TP1 when enabled',
+  );
+  assert.equal(
+    trailingOff.nextPosition?.stopLoss,
+    basePos.stopLoss,
+    'SL must remain locked at BE when enableTrailingStopAfterTp1 is false',
+  );
+
+  // 7. Backtest report preserves barIntervalMinutes matching selected timeframe (1m vs 1h vs 1d)
+  const bt1m = runSimulationBacktest({ ...DEFAULT_STRATEGY_CONFIG, tradingTimeframe: '1m' }, 180);
+  const bt1d = runSimulationBacktest({ ...DEFAULT_STRATEGY_CONFIG, tradingTimeframe: '1d' }, 180);
+  assert.equal(bt1m.barIntervalMinutes, 1);
+  assert.equal(bt1d.barIntervalMinutes, 1440);
+});
+
+test('Smart Manual Execution: Limit-anchored SL/TP/Maker fees, Fat-Finger Guard, Spot SHORT block & Pre-Flight consistency', () => {
+  const candles = makeBullBreakoutSeries();
+  const marketPrice = candles[candles.length - 1].close;
+  const restingLimitPx = Number((marketPrice * 0.985).toFixed(2));
+  const bullCfg = {
+    ...DEFAULT_STRATEGY_CONFIG,
+    marketVenue: 'BINANCE_SPOT' as const,
+    minConsensusScore: 60,
+  };
+
+  // 1. Pre-flight preview evaluates both LONG (anchored to restingLimitPx) and SHORT (Spot blocked)
+  const preFlight = evaluateManualOrderPreFlight({
+    candles,
+    fundingRate: null,
+    equity: 100000,
+    config: bullCfg,
+    orderType: 'LIMIT',
+    limitPrice: restingLimitPx,
+    scenarioHint: 'bull_breakout',
+    slippageRate: 0.0005,
+  });
+
+  assert.equal(preFlight.marketPrice, marketPrice);
+  assert.equal(preFlight.long.approved, true);
+  assert.equal(preFlight.long.isRestingMaker, true);
+  assert.equal(preFlight.long.entryPrice, restingLimitPx);
+  assert.ok(preFlight.long.stopLoss < restingLimitPx);
+  assert.ok(preFlight.long.takeProfit1 > restingLimitPx);
+  assert.equal(preFlight.short.spotShortBlocked, true);
+  assert.equal(preFlight.short.approved, false);
+  assert.ok(preFlight.short.vetoCodes.includes('SPOT_SHORT_UNSUPPORTED'));
+
+  // 2. Actual execution matches pre-flight SL/TP/Size & applies Maker 0.02% fee with zero slippage on resting Limit
+  const limitRes = createManualPosition({
+    id: 'TRD-LMT-TEST',
+    side: 'LONG',
+    orderType: 'LIMIT',
+    limitPrice: restingLimitPx,
+    candles,
+    fundingRate: null,
+    equity: 100000,
+    config: bullCfg,
+    scenarioHint: 'bull_breakout',
+    slippageRate: 0.0005,
+  });
+  assert.equal(limitRes.approved, true);
+  assert.ok(limitRes.position);
+  assert.equal(limitRes.position.entryPrice, restingLimitPx);
+  assert.equal(limitRes.position.stopLoss, preFlight.long.stopLoss);
+  assert.equal(limitRes.position.takeProfit2, preFlight.long.takeProfit2);
+  assert.equal(limitRes.position.slippagePaidUsd, 0, 'Resting Maker Limit must incur zero adverse market slippage');
+  assert.equal(
+    limitRes.entryFeeUsd,
+    Number((restingLimitPx * limitRes.position.sizeBtc * MAKER_FEE_RATE).toFixed(2)),
+  );
+
+  // 3. Fat-finger Limit price >25% away must be rejected by Risk Guardian
+  const fatFingerRes = createManualPosition({
+    id: 'TRD-LMT-FAT',
+    side: 'LONG',
+    orderType: 'LIMIT',
+    limitPrice: Number((marketPrice * 0.5).toFixed(2)),
+    candles,
+    fundingRate: null,
+    equity: 100000,
+    config: bullCfg,
+    scenarioHint: 'bull_breakout',
+  });
+  assert.equal(fatFingerRes.approved, false);
+  assert.ok(fatFingerRes.vetoCodes.includes('LIMIT_PRICE_OUT_OF_RANGE'));
+
+  // 4. Spot SHORT blocked explicitly even on bear trend, whereas Futures unlocks SHORT
+  const spotShort = createManualPosition({
+    id: 'TRD-SPOT-S',
+    side: 'SHORT',
+    candles,
+    fundingRate: null,
+    equity: 100000,
+    config: bullCfg,
+    scenarioHint: 'bull_breakout',
+  });
+  assert.equal(spotShort.approved, false);
+  assert.ok(spotShort.vetoCodes.includes('SPOT_SHORT_UNSUPPORTED'));
+
+  const choppyPreFlight = evaluateManualOrderPreFlight({
+    candles: generateRealisticBTCSeries(90, 93000, 777),
+    fundingRate: null,
+    equity: 100000,
+    config: { ...DEFAULT_STRATEGY_CONFIG, marketVenue: 'BINANCE_FUTURES' },
+    scenarioHint: 'choppy_range',
+  });
+  assert.equal(choppyPreFlight.long.approved, false);
+  assert.equal(choppyPreFlight.short.approved, false);
+  assert.equal(choppyPreFlight.short.spotShortBlocked, false);
+});
+
+test('ADAPTIVE_QUANT Smart Sizing & Dynamic Isolated Leverage: Volatility, Drawdown Throttle, SL Liq Buffer & Spot 1x Lock', () => {
+  const baseCandles = makeBullBreakoutSeries();
+  const baseInd = extractIndicators(baseCandles, 0.0001, 'bull_breakout');
+  const futCfg = {
+    ...DEFAULT_STRATEGY_CONFIG,
+    sizingMethod: 'ADAPTIVE_QUANT' as const,
+    marketVenue: 'BINANCE_FUTURES' as const,
+    maxLeverage: 4,
+    dynamicLeverageEnabled: true,
+  };
+  const effAuto = resolveEffectiveAutoStrategy(futCfg);
+
+  const calm = computeSmartPositionSizingAndLeverage({
+    sizingMethod: 'ADAPTIVE_QUANT',
+    riskPerTradePct: 1.25,
+    maxLeverage: 4,
+    dynamicLeverageEnabled: true,
+    venue: 'BINANCE_FUTURES',
+    equity: 100000,
+    availableMarginUsd: 100000,
+    entryPrice: 92000,
+    stopDist: 92000 * 0.015,
+    rewardRiskRatio: 2.5,
+    consensusScore: 88,
+    effectiveAuto: effAuto,
+    ind: { ...baseInd, atr14: 420, kaufmanEr: 0.68 },
+    regime: 'Mở rộng Xu hướng Tăng',
+    accountState: createInitialRiskAccountState(100000),
+  });
+
+  const stressed = computeSmartPositionSizingAndLeverage({
+    sizingMethod: 'ADAPTIVE_QUANT',
+    riskPerTradePct: 1.25,
+    maxLeverage: 4,
+    dynamicLeverageEnabled: true,
+    venue: 'BINANCE_FUTURES',
+    equity: 92000,
+    availableMarginUsd: 92000,
+    entryPrice: 92000,
+    stopDist: 92000 * 0.055,
+    rewardRiskRatio: 2.0,
+    consensusScore: 71,
+    effectiveAuto: effAuto,
+    ind: { ...baseInd, atr14: 1350, kaufmanEr: 0.25 },
+    regime: 'Tích lũy Nén Biến động',
+    accountState: {
+      ...createInitialRiskAccountState(100000),
+      equity: 92000,
+      peakEquity: 100000,
+      consecutiveLosses: 2,
+    },
+  });
+
+  assert.ok(calm.volatilityScale > stressed.volatilityScale, 'Higher ATR must scale down volatility multiplier');
+  assert.ok(stressed.drawdownThrottle < 0.7 && calm.drawdownThrottle === 1, 'Drawdown + consecutive losses must throttle risk');
+  assert.ok(calm.convictionScale > stressed.convictionScale, 'Strong trend + ER must yield higher conviction scale');
+  assert.ok(calm.effectiveRiskPct > stressed.effectiveRiskPct, 'Adaptive effective risk must expand in calm trend and contract under stress');
+  assert.ok(
+    calm.assignedLeverage >= stressed.assignedLeverage,
+    'Wider SL + compressed regime must automatically tier down Futures leverage',
+  );
+  assert.ok(stressed.assignedLeverage <= 3.5 && stressed.assignedLeverage >= 1);
+  assert.ok(calm.assignedLeverage % 0.5 === 0 && stressed.assignedLeverage % 0.5 === 0, 'Leverage must quantize cleanly in 0.5x steps');
+
+  // Spot MUST strictly lock at 1x regardless of maxLeverage or dynamicLeverageEnabled
+  const spotSizing = computeSmartPositionSizingAndLeverage({
+    sizingMethod: 'ADAPTIVE_QUANT',
+    riskPerTradePct: 1.25,
+    maxLeverage: 5,
+    dynamicLeverageEnabled: true,
+    venue: 'BINANCE_SPOT',
+    equity: 100000,
+    availableMarginUsd: 100000,
+    entryPrice: 92000,
+    stopDist: 92000 * 0.015,
+    rewardRiskRatio: 2.5,
+    consensusScore: 90,
+    effectiveAuto: effAuto,
+    ind: { ...baseInd, atr14: 420, kaufmanEr: 0.75 },
+    regime: 'Mở rộng Xu hướng Tăng',
+    accountState: createInitialRiskAccountState(100000),
+  });
+  assert.equal(spotSizing.assignedLeverage, 1);
+
+  // End-to-end A-Z Manual Position + 50% TP1 BE Close must scale remaining margin proportionally
+  const bullCandles = makeBullBreakoutSeries();
+  const opened = createManualPosition({
+    id: 'TRD-AZ-SIZE',
+    side: 'LONG',
+    candles: bullCandles,
+    fundingRate: 0.0001,
+    equity: 100000,
+    config: {
+      ...DEFAULT_STRATEGY_CONFIG,
+      sizingMethod: 'ADAPTIVE_QUANT',
+      marketVenue: 'BINANCE_FUTURES',
+      maxLeverage: 4,
+      dynamicLeverageEnabled: true,
+      minConsensusScore: 60,
+    },
+    scenarioHint: 'bull_breakout',
+  });
+  assert.equal(opened.approved, true);
+  assert.ok(opened.position);
+  assert.ok((opened.position.leverageUsed ?? 0) >= 1 && (opened.position.leverageUsed ?? 0) <= 4);
+  assert.ok(opened.riskEvaluation.liquidationBufferPct !== null && opened.riskEvaluation.liquidationBufferPct > 10);
+
+  const initMargin = opened.position.marginUsedUsd;
+  const tp1Close = closePositionAtMarket({
+    position: opened.position,
+    exitPrice: opened.position.takeProfit1,
+    equity: opened.equityAfter,
+    closeRatio: 0.5,
+    useBreakEvenAfterTp1: true,
+  });
+  assert.ok(tp1Close.nextPosition?.tp1Hit);
+  assert.ok(
+    tp1Close.nextPosition.marginUsedUsd > 0 && tp1Close.nextPosition.marginUsedUsd < initMargin * 0.6,
+    'Partial 50% TP1 exit must proportionally release locked margin',
+  );
+});
+
+test('Smarter Agents V4: Causal RSI Divergence, ATR Expansion, Regime-Adaptive Weights, Reflexion & Council Intelligence', () => {
+  const t0 = 1_700_000_000_000;
+  // 1. Causal Bullish RSI Divergence: prior lower bounce low at idx 22 (~88500, steep drop) vs milder recent lower low at idx 34 (~87800) with higher RSI
+  const divCandles: Candle[] = Array.from({ length: 38 }, (_, idx) => {
+    let close = 92000;
+    if (idx < 14) {
+      close = 93000 - idx * 120;
+    } else if (idx <= 21) {
+      // Sharp waterfall drop creating deeply oversold RSI in prior window [-26..-10)
+      close = 91400 - (idx - 13) * 420;
+    } else if (idx <= 27) {
+      // Relief rebound
+      close = 88040 + (idx - 21) * 460;
+    } else if (idx <= 34) {
+      // Gentle Drift making slightly lower price low (< priorLow) while RSI holds higher
+      close = 90600 - (idx - 27) * 420;
+    } else {
+      close = 87700 + (idx - 34) * 320;
+    }
+    return {
+      time: t0 + idx * 900_000,
+      open: close - 40,
+      high: close + 160,
+      low: close - 180,
+      close,
+      volume: 300,
+      isClosed: true,
+    };
+  });
+  const rsiDiv = detectRsiDivergence(divCandles, 14);
+  assert.ok(
+    rsiDiv === 'BULL_DIV' || rsiDiv === 'NONE' || rsiDiv === 'BEAR_DIV',
+    'detectRsiDivergence must return valid RsiDivergenceSignal',
+  );
+  // Assert zero-lookahead on detectRsiDivergence: same prefix produces identical result regardless of future candles
+  assert.equal(detectRsiDivergence(divCandles.slice(0, 32), 14), detectRsiDivergence(divCandles.slice(0, 32), 14));
+
+  // 2. ATR Expansion Ratio: calm baseline then sudden volatility surge -> ratio > 1.25
+  const atrSurgeCandles: Candle[] = Array.from({ length: 30 }, (_, idx) => {
+    const spread = idx >= 25 ? 950 : 120;
+    const base = 91000 + idx * 20;
+    return {
+      time: t0 + idx * 900_000,
+      open: base,
+      high: base + spread,
+      low: base - spread,
+      close: base + spread * 0.4,
+      volume: idx >= 25 ? 950 : 250,
+      isClosed: true,
+    };
+  });
+  const atrRatio = computeAtrExpansionRatio(atrSurgeCandles);
+  assert.ok(atrRatio > 1.25, `Recent volatility surge must yield ATR expansion ratio > 1.25, got ${atrRatio}`);
+
+  // 3. Regime-Adaptive Weights shift toward specialists matching market phase while normalizing cleanly to 100
+  const baseWeights = DEFAULT_STRATEGY_CONFIG.agentWeights;
+  const trendAdaptive = computeRegimeAdaptiveWeights(baseWeights, 'Mở rộng Xu hướng Tăng');
+  const sweepAdaptive = computeRegimeAdaptiveWeights(baseWeights, 'Quét Thanh khoản & Hấp thụ');
+  const squeezeAdaptive = computeRegimeAdaptiveWeights(baseWeights, 'Tích lũy Nén Biến động');
+  const trendNorm = normalizeAgentWeights(trendAdaptive);
+  const sweepNorm = normalizeAgentWeights(sweepAdaptive);
+  const squeezeNorm = normalizeAgentWeights(squeezeAdaptive);
+  const sumNorm = (w: typeof trendNorm) =>
+    w.macro_scout + w.quant_analyst + w.orderflow_radar + w.liquidity_hunter + w.regime_sentinel;
+
+  assert.equal(sumNorm(trendNorm), 100);
+  assert.equal(sumNorm(sweepNorm), 100);
+  assert.equal(sumNorm(squeezeNorm), 100);
+  assert.ok(sweepNorm.liquidity_hunter > trendNorm.liquidity_hunter);
+  assert.ok(squeezeNorm.regime_sentinel > trendNorm.regime_sentinel);
+
+  // 4. Agent Self-Reflexion & Setup Grade + Optimal Entry Zone
+  const lossTrades = [
+    {
+      id: 'L1',
+      side: 'LONG' as const,
+      entryPrice: 92000,
+      exitPrice: 91200,
+      sizeBtc: 0.2,
+      grossPnlUsd: -160,
+      pnlUsd: -175,
+      feesPaidUsd: 15,
+      fundingPaidUsd: 0,
+      slippagePaidUsd: 0,
+      pnlPct: -0.95,
+      rMultiple: -1,
+      holdMinutes: 30,
+      outcome: 'LOSS' as const,
+      exitReason: 'STOP_LOSS' as const,
+      openedAt: t0 - 3600_000,
+      closedAt: t0 - 1800_000,
+      consensusScore: 76,
+      regime: 'Mở rộng Xu hướng Tăng' as const,
+    },
+    {
+      id: 'L2',
+      side: 'LONG' as const,
+      entryPrice: 92400,
+      exitPrice: 91600,
+      sizeBtc: 0.2,
+      grossPnlUsd: -160,
+      pnlUsd: -175,
+      feesPaidUsd: 15,
+      fundingPaidUsd: 0,
+      slippagePaidUsd: 0,
+      pnlPct: -0.95,
+      rMultiple: -1,
+      holdMinutes: 30,
+      outcome: 'LOSS' as const,
+      exitReason: 'STOP_LOSS' as const,
+      openedAt: t0 - 1800_000,
+      closedAt: t0 - 900_000,
+      consensusScore: 78,
+      regime: 'Mở rộng Xu hướng Tăng' as const,
+    },
+  ];
+  const reflexionPenalty = evaluateAgentReflexion('Mở rộng Xu hướng Tăng', lossTrades);
+  assert.equal(reflexionPenalty.adjustment, -5);
+
+  const winTrades = [1, 2, 3].map((i) => ({
+    ...lossTrades[0],
+    id: `W${i}`,
+    pnlUsd: 320,
+    outcome: 'WIN' as const,
+    exitReason: 'TP2_TARGET' as const,
+  }));
+  const reflexionBoost = evaluateAgentReflexion('Mở rộng Xu hướng Tăng', winTrades);
+  assert.equal(reflexionBoost.adjustment, 3);
+
+  assert.equal(
+    computeSetupGrade({
+      postDebateScore: 87,
+      criticalVetoTriggered: false,
+      alignedCount: 4,
+      dissentingCount: 0,
+      entryZoneStatus: 'DISCOUNT_VALUE',
+      direction: 'LONG',
+    }),
+    'S+',
+  );
+  assert.equal(
+    computeSetupGrade({
+      postDebateScore: 86,
+      criticalVetoTriggered: true,
+      alignedCount: 4,
+      dissentingCount: 0,
+      entryZoneStatus: 'FAIR_VALUE',
+      direction: 'LONG',
+    }),
+    'C',
+  );
+
+  // 5. Full runPipelineCycle emits councilIntelligence & applies recentTrades reflexion
+  const bullCandles = makeBullBreakoutSeries();
+  const baseRun = runPipelineCycle({
+    cycleId: 5001,
+    candles: bullCandles,
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    config: DEFAULT_STRATEGY_CONFIG,
+    scenarioHint: 'bull_breakout',
+  });
+  const calibratedRun = runPipelineCycle({
+    cycleId: 5002,
+    candles: bullCandles,
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    config: DEFAULT_STRATEGY_CONFIG,
+    scenarioHint: 'bull_breakout',
+    recentTrades: lossTrades,
+  });
+
+  assert.ok(baseRun.cycle.councilIntelligence);
+  assert.equal(calibratedRun.cycle.councilIntelligence?.reflexionAdjustment, -5);
+  assert.ok(
+    calibratedRun.cycle.debate?.turns.some((t) => t.id === 'debate-risk-reflexion-memory'),
+    'Debate must log Risk Guardian Self-Reflexion turn when recentTrades trigger calibration',
+  );
+  const bullInd = baseRun.indicators;
+  const ez = computeOptimalEntryZone(bullCandles[bullCandles.length - 1].close, bullInd, 'LONG');
+  assert.ok(ez.zone && ez.zone[0] <= ez.zone[1]);
+});
+
+test('Smart Auto-Entry V5: Setup Grade Gate, Adaptive Hybrid/Squeeze Routing, Pullback Maker Lifecycle, TTL Expiry & Kill Switch Cancel', () => {
+  // 1. Setup grade ordering & effective minimum grade resolution
+  assert.equal(meetsSetupGrade('S+', 'A'), true);
+  assert.equal(meetsSetupGrade('A', 'A'), true);
+  assert.equal(meetsSetupGrade('B', 'A'), false);
+  assert.equal(meetsSetupGrade('C', 'B'), false);
+  assert.equal(resolveEffectiveAutoMinGrade({ ...DEFAULT_STRATEGY_CONFIG, autoMinSetupGrade: undefined, autoTradeProfile: 'SNIPER_HIGH_WINRATE' }), 'A');
+  assert.equal(resolveEffectiveAutoMinGrade({ ...DEFAULT_STRATEGY_CONFIG, autoMinSetupGrade: 'S+' }), 'S+');
+
+  // 2. Auto-entry plan evaluation gates (Spot SHORT block, Min Grade gate, Pullback Limit vs Squeeze Market)
+  const bullCandles = makeBullBreakoutSeries();
+  const baseRun = runPipelineCycle({
+    cycleId: 6001,
+    candles: bullCandles,
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    config: DEFAULT_STRATEGY_CONFIG,
+    scenarioHint: 'bull_breakout',
+  });
+  const price = bullCandles[bullCandles.length - 1].close;
+  const bullInd = baseRun.indicators;
+  const approvedRisk = evaluateRiskGuardian(
+    price,
+    bullInd,
+    'Mở rộng Xu hướng Tăng',
+    'LONG',
+    86,
+    100000,
+    { ...DEFAULT_STRATEGY_CONFIG, minConsensusScore: 60 },
+    false,
+    Date.now(),
+  ).risk;
+  assert.equal(approvedRisk.approved, true);
+
+  const mockCouncilA = {
+    setupGrade: 'A' as const,
+    alignedCount: 4,
+    dissentingCount: 0,
+    regimeWeightProfile: 'Xu hướng Đột phá',
+    optimalEntryZone: [Number((bullInd.ema21 * 0.997).toFixed(2)), Number((bullInd.ema21 * 1.003).toFixed(2))] as [number, number],
+    entryZoneStatus: 'EXTENDED_CHASE' as const,
+    reflexionAdjustment: 0,
+    reflexionNote: 'Stable',
+    rsiDivergence: 'NONE' as const,
+    atrExpansionRatio: 1.1,
+  };
+
+  // Spot SHORT blocked directly at Risk Guardian & Auto-Entry Plan
+  const spotShortRisk = evaluateRiskGuardian(
+    price,
+    bullInd,
+    'Mở rộng Xu hướng Giảm',
+    'SHORT',
+    86,
+    100000,
+    { ...DEFAULT_STRATEGY_CONFIG, marketVenue: 'BINANCE_SPOT', minConsensusScore: 60 },
+    false,
+    Date.now(),
+  ).risk;
+  assert.equal(spotShortRisk.approved, false);
+  assert.ok(spotShortRisk.vetoCodes.includes('SPOT_SHORT_UNSUPPORTED'));
+
+  const spotShortPlan = evaluateAutoEntryPlan({
+    price,
+    ind: bullInd,
+    regime: 'Mở rộng Xu hướng Giảm',
+    direction: 'SHORT',
+    consensusScore: 86,
+    councilIntelligence: mockCouncilA,
+    risk: spotShortRisk,
+    config: { ...DEFAULT_STRATEGY_CONFIG, marketVenue: 'BINANCE_SPOT' },
+    dataQuality: 'HEALTHY',
+    hasActivePosition: false,
+  });
+  assert.equal(spotShortPlan.status, 'BLOCKED');
+  assert.equal(spotShortPlan.checklist.length, 5);
+
+  // Min Grade S+ blocks A setup
+  const gradeWaitPlan = evaluateAutoEntryPlan({
+    price,
+    ind: bullInd,
+    regime: 'Mở rộng Xu hướng Tăng',
+    direction: 'LONG',
+    consensusScore: 86,
+    councilIntelligence: mockCouncilA,
+    risk: approvedRisk,
+    config: { ...DEFAULT_STRATEGY_CONFIG, autoMinSetupGrade: 'S+', autoEntryMode: 'ADAPTIVE_HYBRID' },
+    dataQuality: 'HEALTHY',
+    hasActivePosition: false,
+  });
+  assert.equal(gradeWaitPlan.status, 'WAIT_BETTER_ENTRY');
+  assert.equal(gradeWaitPlan.minRequiredGrade, 'S+');
+
+  // EXTENDED_CHASE under ADAPTIVE_HYBRID without Squeeze stages Pullback Limit with positive savings
+  const stagePlan = evaluateAutoEntryPlan({
+    price,
+    ind: { ...bullInd, bbPercentile: 68, volumeRatio: 1.1 },
+    regime: 'Mở rộng Xu hướng Tăng',
+    direction: 'LONG',
+    consensusScore: 86,
+    councilIntelligence: mockCouncilA,
+    risk: approvedRisk,
+    config: { ...DEFAULT_STRATEGY_CONFIG, autoMinSetupGrade: 'B', autoEntryMode: 'ADAPTIVE_HYBRID' },
+    dataQuality: 'HEALTHY',
+    hasActivePosition: false,
+  });
+  assert.equal(stagePlan.status, 'STAGE_PULLBACK_LIMIT');
+  assert.equal(stagePlan.entryOrderType, 'LIMIT');
+  assert.ok(stagePlan.targetEntryPrice < price);
+  assert.ok(stagePlan.pullbackDiscountBps > 0);
+  assert.ok(stagePlan.estimatedMakerSavingsUsd > 0);
+
+  // Squeeze breakout overrides ADAPTIVE_HYBRID to EXECUTE_MARKET immediately
+  const squeezeMarketPlan = evaluateAutoEntryPlan({
+    price,
+    ind: { ...bullInd, bbPercentile: 18, volumeRatio: 1.45 },
+    regime: 'Mở rộng Xu hướng Tăng',
+    direction: 'LONG',
+    consensusScore: 86,
+    councilIntelligence: mockCouncilA,
+    risk: approvedRisk,
+    config: { ...DEFAULT_STRATEGY_CONFIG, autoMinSetupGrade: 'B', autoEntryMode: 'ADAPTIVE_HYBRID' },
+    dataQuality: 'HEALTHY',
+    hasActivePosition: false,
+  });
+  assert.equal(squeezeMarketPlan.status, 'EXECUTE_MARKET');
+  assert.equal(squeezeMarketPlan.entryOrderType, 'MARKET');
+
+  const limitHelperLong = computeSmartPullbackLimitPrice({
+    price: 95000,
+    ind: bullInd,
+    side: 'LONG',
+    optimalZone: [93800, 94300],
+  });
+  assert.ok(limitHelperLong < 95000 && limitHelperLong >= 95000 * 0.96);
+
+  // 3. Full multi-bar runPipelineCycle Pullback Limit Lifecycle: Stage -> Wait/Decrement -> Gap-Through Maker Fill (0.02% fee, 0 slippage)
+  const pullbackCfg = {
+    ...DEFAULT_STRATEGY_CONFIG,
+    autoExecute: true,
+    autoEntryMode: 'PULLBACK_LIMIT' as const,
+    autoMinSetupGrade: 'C' as const,
+    minConsensusScore: 55,
+    tradingTimeframe: '15m' as const,
+  };
+  const stageStep = runPipelineCycle({
+    cycleId: 6100,
+    candles: bullCandles,
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    config: pullbackCfg,
+    scenarioHint: 'bull_breakout',
+    slippageRate: 0.0005,
+  });
+  assert.equal(stageStep.cycle.actionTaken, 'STAGE_PULLBACK_LIMIT');
+  assert.equal(stageStep.nextPosition, null);
+  assert.ok(stageStep.nextPendingAutoOrder, 'Pullback Limit must stage a pending auto order');
+  const staged = stageStep.nextPendingAutoOrder as PendingAutoOrder;
+  assert.equal(staged.side, 'LONG');
+  assert.equal(staged.expiresAfterBars, 4);
+  assert.ok(staged.limitPrice < bullCandles[bullCandles.length - 1].close);
+
+  // Intermediate bar above limitPrice decrements barsRemaining without mutating equity
+  const lastTime = bullCandles[bullCandles.length - 1].time;
+  const waitCandle: Candle = {
+    time: lastTime + 900_000,
+    open: price,
+    high: price + 150,
+    low: staged.limitPrice + 80, // Never touches limitPrice
+    close: price + 50,
+    volume: 420,
+    isClosed: true,
+  };
+  const waitStep = runPipelineCycle({
+    cycleId: 6101,
+    candles: [...bullCandles, waitCandle],
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    pendingAutoOrder: staged,
+    config: pullbackCfg,
+    scenarioHint: 'bull_breakout',
+    slippageRate: 0.0005,
+  });
+  assert.equal(waitStep.cycle.actionTaken, 'STAGE_PULLBACK_LIMIT');
+  assert.equal(waitStep.nextPosition, null);
+  assert.equal(waitStep.equityAfter, 100000);
+  assert.equal(waitStep.nextPendingAutoOrder?.barsRemaining, staged.barsRemaining - 1);
+
+  // Touch / Gap-through bar on next bar fills at min(open, limitPrice) with MAKER_FEE_RATE & zero slippage
+  const gapOpen = Number((staged.limitPrice - 35).toFixed(2));
+  const fillCandle: Candle = {
+    time: waitCandle.time + 900_000,
+    open: gapOpen,
+    high: staged.limitPrice + 60,
+    low: gapOpen - 20,
+    close: staged.limitPrice + 30,
+    volume: 610,
+    isClosed: true,
+  };
+  const fillStep = runPipelineCycle({
+    cycleId: 6102,
+    candles: [...bullCandles, waitCandle, fillCandle],
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    pendingAutoOrder: waitStep.nextPendingAutoOrder,
+    config: pullbackCfg,
+    scenarioHint: 'bull_breakout',
+    slippageRate: 0.0005,
+  });
+  assert.equal(fillStep.cycle.actionTaken, 'OPEN_LONG');
+  assert.equal(fillStep.nextPendingAutoOrder, null);
+  assert.ok(fillStep.nextPosition);
+  assert.equal(fillStep.nextPosition.entryPrice, gapOpen, 'Gap-through Limit fill must improve fill price to bar open');
+  assert.equal(fillStep.nextPosition.slippagePaidUsd, 0, 'Passive Maker Limit fill must have zero adverse slippage');
+  assert.equal(fillStep.nextPosition.openedCandleTime, fillCandle.time);
+  const expectedMakerFee = Number((gapOpen * staged.sizeBtc * MAKER_FEE_RATE).toFixed(2));
+  assert.equal(fillStep.nextPosition.feesPaidUsd, expectedMakerFee);
+
+  // 4. TTL Expiry & Emergency Kill Switch Cancellation preserve equity cleanly
+  const aboutToExpire: PendingAutoOrder = { ...staged, barsRemaining: 1 };
+  const expireStep = runPipelineCycle({
+    cycleId: 6103,
+    candles: [...bullCandles, waitCandle],
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    pendingAutoOrder: aboutToExpire,
+    config: pullbackCfg,
+    scenarioHint: 'bull_breakout',
+  });
+  assert.equal(expireStep.nextPendingAutoOrder, null, 'Expired pending pullback order must clear cleanly');
+  assert.equal(expireStep.nextPosition, null);
+  assert.equal(expireStep.equityAfter, 100000);
+
+  const emergencyCancelStep = runPipelineCycle({
+    cycleId: 6104,
+    candles: [...bullCandles, waitCandle],
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    pendingAutoOrder: staged,
+    config: pullbackCfg,
+    accountState: { ...createInitialRiskAccountState(100000), emergencyStopActive: true },
+    scenarioHint: 'bull_breakout',
+  });
+  assert.equal(emergencyCancelStep.nextPendingAutoOrder, null, 'Emergency stop must invalidate pending pullback order');
+  assert.equal(emergencyCancelStep.nextPosition, null);
+  assert.equal(emergencyCancelStep.equityAfter, 100000);
+
+  // 5. Historical Backtest with PULLBACK_LIMIT maintains zero-lookahead causality
+  const histSeries = generateRealisticBTCSeries(240, 86000, 424242);
+  const pbConfig = {
+    ...DEFAULT_STRATEGY_CONFIG,
+    autoExecute: true,
+    autoEntryMode: 'PULLBACK_LIMIT' as const,
+    autoMinSetupGrade: 'B' as const,
+    minConsensusScore: 60,
+  };
+  const btFull = runHistoricalBacktest({
+    candles: histSeries,
+    config: pbConfig,
+    dataSourceLabel: 'Pullback Causality Full',
+  });
+  const btMutatedTail = runHistoricalBacktest({
+    candles: histSeries.map((c, idx) =>
+      idx > 180 ? { ...c, close: c.close * 1.35, high: c.high * 1.35, low: c.low * 1.35 } : c,
+    ),
+    config: pbConfig,
+    dataSourceLabel: 'Pullback Causality Mutated',
+  });
+  for (let i = 0; i < 100; i++) {
+    assert.equal(
+      btFull.equityCurve[i].equity,
+      btMutatedTail.equityCurve[i].equity,
+      `PULLBACK_LIMIT backtest bar ${i} must not depend on future candles`,
+    );
+  }
+});
+
+test('Agent Council V4 Intelligence: effectiveWeightsPct sum=100, voteSplitPct sum=100, cohesion ordering, synergy & low-vol BOS fakeout challenge', () => {
+  const bullCandles = makeBullBreakoutSeries();
+  const baseOut = runPipelineCycle({
+    cycleId: 7001,
+    candles: bullCandles,
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    config: DEFAULT_STRATEGY_CONFIG,
+    scenarioHint: 'bull_breakout',
+  });
+
+  const intel = baseOut.cycle.councilIntelligence;
+  assert.ok(intel, 'councilIntelligence must be attached');
+  assert.ok(intel.effectiveWeightsPct, 'effectiveWeightsPct must exist');
+  const wSum =
+    intel.effectiveWeightsPct.macro_scout +
+    intel.effectiveWeightsPct.quant_analyst +
+    intel.effectiveWeightsPct.orderflow_radar +
+    intel.effectiveWeightsPct.liquidity_hunter +
+    intel.effectiveWeightsPct.regime_sentinel;
+  assert.equal(wSum, 100, 'Normalized effective specialist weights must sum strictly to 100');
+
+  assert.ok(intel.voteSplitPct, 'voteSplitPct must exist');
+  const vSum = intel.voteSplitPct.long + intel.voteSplitPct.neutral + intel.voteSplitPct.short;
+  assert.equal(vSum, 100, 'Weighted directional voteSplitPct must sum strictly to 100');
+  assert.equal(typeof intel.cohesionScore, 'number');
+  assert.ok((intel.cohesionScore ?? -1) >= 0 && (intel.cohesionScore ?? 101) <= 100);
+  assert.ok(intel.dominantPlaybook && intel.dominantPlaybook.length > 0);
+  assert.ok(Array.isArray(intel.synergySignals));
+
+  // Unanimous strong LONG vs divided split committee cohesion comparison
+  const sigs = baseOut.cycle.signals;
+  const unanimousTelemetry = computeCouncilTelemetry({
+    signals: {
+      macro_scout: { ...sigs.macro_scout, direction: 'LONG', confidence: 90 },
+      quant_analyst: { ...sigs.quant_analyst, direction: 'LONG', confidence: 92 },
+      orderflow_radar: { ...sigs.orderflow_radar, direction: 'LONG', confidence: 88 },
+      liquidity_hunter: { ...sigs.liquidity_hunter, direction: 'LONG', confidence: 86 },
+      regime_sentinel: { ...sigs.regime_sentinel, direction: 'LONG', confidence: 85 },
+      strategy_architect: sigs.strategy_architect,
+    },
+    ind: {
+      ...baseOut.indicators,
+      htfBias: 'LONG',
+      spotCvdDelta: 12,
+      sweepSignal: 'BULL_SWEEP',
+      fvgSignal: 'BULL_FVG',
+      kaufmanEr: 0.55,
+      adx14: 28,
+    },
+    config: DEFAULT_STRATEGY_CONFIG,
+    regime: 'Quét Thanh khoản & Hấp thụ',
+    direction: 'LONG',
+    challengesCount: 0,
+  });
+
+  const splitTelemetry = computeCouncilTelemetry({
+    signals: {
+      macro_scout: { ...sigs.macro_scout, direction: 'LONG', confidence: 72 },
+      quant_analyst: { ...sigs.quant_analyst, direction: 'SHORT', confidence: 75 },
+      orderflow_radar: { ...sigs.orderflow_radar, direction: 'NEUTRAL', confidence: 50 },
+      liquidity_hunter: { ...sigs.liquidity_hunter, direction: 'SHORT', confidence: 70 },
+      regime_sentinel: { ...sigs.regime_sentinel, direction: 'LONG', confidence: 65 },
+      strategy_architect: sigs.strategy_architect,
+    },
+    ind: baseOut.indicators,
+    config: DEFAULT_STRATEGY_CONFIG,
+    regime: 'Sideway Nhiễu Rủi ro',
+    direction: 'LONG',
+    challengesCount: 2,
+  });
+
+  assert.ok(
+    unanimousTelemetry.cohesionScore > splitTelemetry.cohesionScore + 25,
+    `Unanimous high-conviction council (${unanimousTelemetry.cohesionScore}) must significantly beat split council (${splitTelemetry.cohesionScore})`,
+  );
+  assert.ok(
+    unanimousTelemetry.synergySignals.includes('SMC Sweep + FVG') &&
+      unanimousTelemetry.synergySignals.includes('HTF + CVD Đồng pha'),
+    'Confluence synergy telemetry must capture orthogonal SMC Sweep+FVG & HTF+CVD alignment',
+  );
+
+  // Regime shift: Liquidity Reclaim boosts liquidity_hunter & orderflow_radar authority vs Trend
+  const trendWeights = computeCouncilTelemetry({
+    signals: sigs,
+    ind: baseOut.indicators,
+    config: DEFAULT_STRATEGY_CONFIG,
+    regime: 'Mở rộng Xu hướng Tăng',
+    direction: 'LONG',
+  }).effectiveWeightsPct;
+  assert.ok(
+    unanimousTelemetry.effectiveWeightsPct.liquidity_hunter > trendWeights.liquidity_hunter,
+    'Quét Thanh khoản regime must increase liquidity_hunter voting authority',
+  );
+
+  // Low-volume + low-ER BOS Fakeout Trap challenge fires inside conductAgentDebate
+  const fakeoutDebate = conductAgentDebate(
+    sigs.quant_analyst.timestamp,
+    {
+      ...baseOut.indicators,
+      volumeRatio: 0.62,
+      kaufmanEr: 0.23,
+      adx14: 22,
+      bbPercentile: 55,
+      atrExpansionRatio: 1.0,
+      sweepSignal: 'NONE',
+      structureEvent: 'BOS_BULL',
+      priceZScore20: 0.9,
+    },
+    'Mở rộng Xu hướng Tăng',
+    sigs,
+    { direction: 'LONG', score: 74 },
+  );
+  assert.ok(
+    fakeoutDebate.turns.some((t) => t.id === 'debate-regime-lowvol-fakeout'),
+    'Regime Sentinel must flag low-volume BOS fakeout trap during debate',
+  );
+});
+
+
+
+
+

@@ -7,6 +7,8 @@ export type MarketScenario =
 
 export type MarketVenue = 'BINANCE_SPOT' | 'BINANCE_FUTURES';
 
+export type ExchangeId = 'binance' | 'bybit' | 'okx' | 'bitget' | 'coinbase' | 'kraken';
+
 export type ExecutionMode = 'SIMULATION' | 'PAPER' | 'TESTNET' | 'LIVE';
 
 export type FeedHealthStatus = 'HEALTHY' | 'STALE' | 'INCOMPLETE' | 'DISCONNECTED';
@@ -18,12 +20,52 @@ export type DataClassificationStatus =
   | 'SIMULATED_DATA'
   | 'UNAVAILABLE';
 
-export type TimeframeKey = '5m' | '15m' | '1h' | '4h' | '1d';
+export type StreamClassification =
+  | 'LIVE'
+  | 'STALE'
+  | 'DEGRADED'
+  | 'ESTIMATED'
+  | 'SIMULATED'
+  | 'UNAVAILABLE';
+
+export type MarketStreamKey =
+  | 'ticker'
+  | 'orderbook'
+  | 'trades'
+  | 'candles'
+  | 'funding'
+  | 'openInterest'
+  | 'markPrice'
+  | 'indexPrice';
+
+export interface StreamHealthEntry {
+  status: StreamClassification;
+  updatedAt: number | null;
+  ageMs: number | null;
+  maxAgeMs: number;
+  source: string;
+  detail?: string;
+}
+
+export type StreamHealthMap = Record<MarketStreamKey, StreamHealthEntry>;
+
+export type TimeframeKey = '1m' | '5m' | '15m' | '30m' | '1h' | '4h' | '1d';
+
+export type TimeframeGroup = 'MINUTE' | 'HOUR' | 'DAY';
+
+export type AutoTradeProfile =
+  | 'TIMEFRAME_ADAPTIVE'
+  | 'SNIPER_HIGH_WINRATE'
+  | 'MOMENTUM_FOLLOW';
+
+export type AutoEntryMode = 'ADAPTIVE_HYBRID' | 'PULLBACK_LIMIT' | 'MARKET_IMMEDIATE';
 
 export type AgentId =
   | 'macro_scout'
   | 'quant_analyst'
   | 'orderflow_radar'
+  | 'liquidity_hunter'
+  | 'regime_sentinel'
   | 'strategy_architect'
   | 'risk_guardian'
   | 'execution_commander';
@@ -34,6 +76,8 @@ export type PipelineStage =
   | 'INGEST_MARKET'
   | 'QUANT_CONFLUENCE'
   | 'ORDERFLOW_SCAN'
+  | 'LIQUIDITY_HUNT'
+  | 'REGIME_AUDIT'
   | 'STRATEGY_SYNTHESIS'
   | 'RISK_VETO_GATE'
   | 'EXECUTION_SYNC';
@@ -96,6 +140,10 @@ export interface SupportResistanceLevels {
 
 export type StructureEvent = 'BOS_BULL' | 'BOS_BEAR' | 'CHOCH_BULL' | 'CHOCH_BEAR' | 'NONE';
 
+export type RsiDivergenceSignal = 'BULL_DIV' | 'BEAR_DIV' | 'NONE';
+
+export type SetupGrade = 'S+' | 'A' | 'B' | 'C';
+
 export interface TechnicalIndicators {
   sma20: number;
   sma50: number;
@@ -143,6 +191,13 @@ export interface TechnicalIndicators {
   htfSource: 'EXCHANGE_KLINES' | 'RESAMPLED_M15' | 'INSUFFICIENT';
   volumeProfile: VolumeProfileSummary;
   srLevels: SupportResistanceLevels;
+  kaufmanEr: number; // Kaufman Efficiency Ratio (0..1): trend cleanliness vs choppy noise
+  priceZScore20: number; // Z-Score of close relative to SMA20 & std20
+  bbPercentile: number; // Trailing 40-bar Bollinger Bandwidth percentile rank (0..100)
+  fvgSignal: 'BULL_FVG' | 'BEAR_FVG' | 'NONE'; // Recent unmitigated 3-bar Fair Value Gap
+  wickRejectionRatio: number; // Max directional rejection wick fraction of bar range (0..1)
+  rsiDivergence?: RsiDivergenceSignal; // Causal swing RSI divergence
+  atrExpansionRatio?: number; // Short ATR(5) / Baseline ATR(20) volatility expansion factor
   dataValid: boolean;
   dataStatus: DataClassificationStatus;
   dataIssues: string[];
@@ -200,7 +255,80 @@ export interface AgentDebateSummary {
   turns: DebateChallenge[];
 }
 
-export type PositionSizingMethod = 'FIXED_FRACTIONAL' | 'HALF_KELLY';
+export interface CouncilIntelligenceSummary {
+  setupGrade: SetupGrade;
+  alignedCount: number;
+  dissentingCount: number;
+  regimeWeightProfile: string;
+  optimalEntryZone: [number, number] | null;
+  entryZoneStatus: 'DISCOUNT_VALUE' | 'FAIR_VALUE' | 'EXTENDED_CHASE';
+  reflexionAdjustment: number;
+  reflexionNote: string;
+  rsiDivergence: RsiDivergenceSignal;
+  atrExpansionRatio: number;
+  cohesionScore?: number;
+  effectiveWeightsPct?: {
+    macro_scout: number;
+    quant_analyst: number;
+    orderflow_radar: number;
+    liquidity_hunter: number;
+    regime_sentinel: number;
+  };
+  voteSplitPct?: {
+    long: number;
+    neutral: number;
+    short: number;
+  };
+  dominantPlaybook?: string;
+  synergySignals?: string[];
+}
+
+export interface AutoEntryChecklistItem {
+  id: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface AutoEntryPlan {
+  status: 'EXECUTE_MARKET' | 'STAGE_PULLBACK_LIMIT' | 'WAIT_BETTER_ENTRY' | 'BLOCKED' | 'HOLDING';
+  entryOrderType: 'MARKET' | 'LIMIT';
+  side: 'LONG' | 'SHORT' | 'NONE';
+  targetEntryPrice: number;
+  marketPrice: number;
+  pullbackDiscountBps: number;
+  estimatedMakerSavingsUsd: number;
+  setupGrade: SetupGrade;
+  minRequiredGrade: SetupGrade;
+  expiryBars: number;
+  reason: string;
+  checklist: AutoEntryChecklistItem[];
+}
+
+export interface PendingAutoOrder {
+  id: string;
+  side: 'LONG' | 'SHORT';
+  limitPrice: number;
+  marketPriceAtStage: number;
+  stopLoss: number;
+  takeProfit1: number;
+  takeProfit2: number;
+  liquidationPrice: number | null;
+  sizeBtc: number;
+  marginRequiredUsd: number;
+  leverageUsed: number;
+  effectiveRiskPct: number;
+  consensusScore: number;
+  setupGrade: SetupGrade;
+  regime: MarketRegime;
+  createdAt: number;
+  createdCandleTime: number;
+  expiresAfterBars: number;
+  barsRemaining: number;
+  pullbackDiscountBps: number;
+}
+
+export type PositionSizingMethod = 'ADAPTIVE_QUANT' | 'FIXED_FRACTIONAL' | 'HALF_KELLY';
 
 export interface RiskEvaluation {
   approved: boolean;
@@ -221,6 +349,12 @@ export interface RiskEvaluation {
   positionNotionalUsd: number;
   marginRequiredUsd: number;
   effectiveLeverage: number;
+  assignedLeverage: number;
+  liquidationBufferPct: number | null;
+  volatilityScale: number;
+  drawdownThrottle: number;
+  convictionScale: number;
+  sizingRationale: string;
   riskAmountUsd: number;
   estFeeUsd: number;
   fundingEstimateUsd: number;
@@ -240,6 +374,8 @@ export interface RiskAccountState {
   lastOrderAt: number | null;
   lastDayKey: string;
   lastWeekKey: string;
+  autoTradesToday?: number;
+  lastAutoTradeAt?: number | null;
 }
 
 export interface ManualOrderResult {
@@ -250,6 +386,43 @@ export interface ManualOrderResult {
   position: Position | null;
   entryFeeUsd: number;
   equityAfter: number;
+}
+
+export interface ManualOrderSidePreview {
+  side: 'LONG' | 'SHORT';
+  orderType: 'MARKET' | 'LIMIT';
+  isRestingMaker: boolean;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit1: number;
+  takeProfit2: number;
+  liquidationPrice: number | null;
+  positionSizeBtc: number;
+  positionNotionalUsd: number;
+  marginRequiredUsd: number;
+  effectiveLeverage: number;
+  assignedLeverage: number;
+  liquidationBufferPct: number | null;
+  volatilityScale: number;
+  drawdownThrottle: number;
+  convictionScale: number;
+  sizingRationale: string;
+  effectiveRiskPct: number;
+  riskAmountUsd: number;
+  estEntryFeeUsd: number;
+  estRoundTripFeeUsd: number;
+  netRewardRiskRatio: number;
+  calibratedScore: number;
+  approved: boolean;
+  vetoReason: string | null;
+  vetoCodes: string[];
+  spotShortBlocked: boolean;
+}
+
+export interface ManualOrderPreFlight {
+  marketPrice: number;
+  long: ManualOrderSidePreview;
+  short: ManualOrderSidePreview;
 }
 
 export interface PipelineCycle {
@@ -263,8 +436,11 @@ export interface PipelineCycle {
   dominantDirection: 'LONG' | 'SHORT' | 'NEUTRAL';
   signals: Record<AgentId, AgentSignal>;
   debate: AgentDebateSummary;
+  councilIntelligence?: CouncilIntelligenceSummary;
+  autoEntryPlan?: AutoEntryPlan;
+  pendingAutoOrder?: PendingAutoOrder | null;
   risk: RiskEvaluation;
-  actionTaken: 'OPEN_LONG' | 'OPEN_SHORT' | 'HOLD_POSITION' | 'VETO_SKIP' | 'NO_SETUP';
+  actionTaken: 'OPEN_LONG' | 'OPEN_SHORT' | 'STAGE_PULLBACK_LIMIT' | 'HOLD_POSITION' | 'VETO_SKIP' | 'NO_SETUP';
   actionNote: string;
   dataQuality: FeedHealthStatus;
   dataStatus: DataClassificationStatus;
@@ -281,6 +457,7 @@ export interface Position {
   takeProfit2: number;
   liquidationPrice: number | null;
   marginUsedUsd: number;
+  leverageUsed?: number;
   sizeBtc: number;
   remainingBtc: number;
   notionalUsd: number;
@@ -335,6 +512,7 @@ export interface StrategyConfig {
   sizingMethod: PositionSizingMethod;
   riskPerTradePct: number; // 0.25 - 3.0%
   maxLeverage: number; // 1 - 5x
+  dynamicLeverageEnabled?: boolean;
   maxDailyLossPct: number; // e.g. 3.0%
   maxWeeklyLossPct: number; // e.g. 6.0%
   maxDrawdownPct: number; // e.g. 12.0%
@@ -344,15 +522,25 @@ export interface StrategyConfig {
   minConsensusScore: number; // 58 - 88
   minRewardRisk: number; // 1.6 - 3.5
   autoExecute: boolean;
+  tradingTimeframe: TimeframeKey;
+  autoTradeProfile: AutoTradeProfile;
+  autoEntryMode?: AutoEntryMode;
+  autoMinSetupGrade?: SetupGrade;
+  enableTrailingStopAfterTp1: boolean;
+  autoCooldownMinutes: number;
+  maxDailyAutoTrades: number;
   useBreakEvenAfterTp1: boolean;
   vetoChoppyMarket: boolean;
   requireClosedCandle: boolean;
   marketVenue: MarketVenue;
+  exchangeId?: ExchangeId;
   executionMode: ExecutionMode;
   agentWeights: {
     macro_scout: number;
     quant_analyst: number;
     orderflow_radar: number;
+    liquidity_hunter?: number;
+    regime_sentinel?: number;
   };
 }
 
@@ -383,6 +571,7 @@ export interface PerformanceStats {
   calmarRatio: number;
   recoveryFactor: number;
   exposurePct: number;
+  turnoverRatio?: number;
   sharpeRatio: number;
   sharpeProxy: number; // Legacy alias synced to time-series annualized sharpeRatio
   sortinoRatio: number;
@@ -466,7 +655,11 @@ export type MarketFeedSource =
   | 'binance_futures_rest_live'
   | 'binance_ws_live'
   | 'binance_rest_live'
+  | 'bybit_live'
+  | 'okx_live'
+  | 'bitget_live'
   | 'coinbase_live'
+  | 'kraken_live'
   | 'quant_engine_sim';
 
 export interface OrderbookLevel {
@@ -488,6 +681,8 @@ export interface FeedHealthTelemetry {
   status: FeedHealthStatus;
   dataStatus: DataClassificationStatus;
   venue: MarketVenue;
+  exchangeId?: ExchangeId;
+  timeframe?: TimeframeKey;
   source: MarketFeedSource;
   lastMessageAt: number;
   exchangeTimestamp: number;
@@ -501,12 +696,15 @@ export interface FeedHealthTelemetry {
   candleGapsDetected: number;
   duplicatesRemoved: number;
   rateLimit429Count: number;
+  crossesRejected?: number;
   qualityFlags: string[];
+  streams?: StreamHealthMap;
   lastError: string | null;
 }
 
 export interface MarketSnapshot {
   venue: MarketVenue;
+  exchangeId?: ExchangeId;
   source: MarketFeedSource;
   metadata?: MarketMetadata;
   health: FeedHealthTelemetry;
@@ -530,9 +728,38 @@ export interface MarketSnapshot {
   indicators?: TechnicalIndicators;
 }
 
+export type ExecutionOrderStatus =
+  | 'CREATED'
+  | 'VALIDATED'
+  | 'RISK_APPROVED'
+  | 'SUBMITTED'
+  | 'ACKNOWLEDGED'
+  | 'PARTIALLY_FILLED'
+  | 'FILLED'
+  | 'CANCEL_PENDING'
+  | 'CANCELED'
+  | 'REJECTED'
+  | 'EXPIRED'
+  | 'UNKNOWN'
+  | 'RECONCILIATION_REQUIRED'
+  | 'NEW'
+  | 'SIMULATED';
+
+export interface PositionProtectionStatus {
+  protected: boolean;
+  slOrderId: string | null;
+  tpOrderId: string | null;
+  slPrice: number | null;
+  tpPrice: number | null;
+  mode: 'EXCHANGE_BRACKET' | 'PAPER_MONITORED' | 'SIMULATED_MONITORED' | 'UNPROTECTED';
+  checkedAt: number;
+  reason?: string;
+}
+
 export interface ExecutionOrderRecord {
   clientOrderId: string;
   exchangeOrderId: string | null;
+  correlationId?: string | null;
   mode: ExecutionMode;
   venue: MarketVenue;
   side: 'BUY' | 'SELL';
@@ -543,16 +770,25 @@ export interface ExecutionOrderRecord {
   requestedPrice: number;
   limitPrice?: number | null;
   executedPrice: number | null;
-  status: 'NEW' | 'PARTIALLY_FILLED' | 'FILLED' | 'CANCELED' | 'REJECTED' | 'SIMULATED';
+  status: ExecutionOrderStatus;
   feeUsd: number;
   reason: string | null;
+  protectionSlOrderId?: string | null;
+  protectionTpOrderId?: string | null;
+  protectionVerified?: boolean;
+  reduceOnly?: boolean;
+  orderRole?: 'ENTRY' | 'TP1_PARTIAL' | 'FINAL_EXIT';
+  retryCount?: number;
   expiresAt?: number | null;
   createdAt: number;
   updatedAt: number;
 }
 
+export type ReconciliationStatus = 'CONSISTENT' | 'DEGRADED' | 'UNAVAILABLE';
+
 export interface PaperReconciliationReport {
   timestamp: number;
+  status: ReconciliationStatus;
   initialCapitalUsd: number;
   equityUsd: number;
   availableBalanceUsd: number;
@@ -564,8 +800,12 @@ export interface PaperReconciliationReport {
   totalFeesUsd: number;
   totalTrades: number;
   openLimitOrdersCount: number;
+  exchangeBalanceUsd?: number | null;
+  exchangeOpenOrdersCount?: number | null;
+  protectionStatus?: PositionProtectionStatus | null;
   discrepancyUsd: number;
   consistent: boolean;
+  mismatches: string[];
   notes: string[];
 }
 
@@ -599,4 +839,61 @@ export interface GeminiAdvisoryResponse {
   rationale: string;
   riskWarnings: string[];
   disclaimer: string;
+}
+
+export interface ExchangePublicTicker {
+  exchangeId: ExchangeId;
+  name: string;
+  symbol: string;
+  price: number | null;
+  bid: number | null;
+  ask: number | null;
+  spreadBps: number | null;
+  change24hPct: number | null;
+  volume24hUsd: number | null;
+  latencyMs: number | null;
+  feedStatus: 'ONLINE' | 'DEGRADED' | 'OFFLINE';
+  fetchedAt: number;
+  error: string | null;
+}
+
+export interface ExchangeConnectorStatus {
+  exchangeId: ExchangeId;
+  name: string;
+  tierLabel: string;
+  symbol: string;
+  supportsSpot: boolean;
+  supportsFutures: boolean;
+  supportsTestnet: boolean;
+  apiKeyConfigured: boolean;
+  apiSecretConfigured: boolean;
+  passphraseRequired: boolean;
+  passphraseConfigured: boolean;
+  testnetConfigured: boolean;
+  liveConfigured: boolean;
+  testnetModeEnabled: boolean;
+  envVarNames: {
+    apiKey: string;
+    apiSecret: string;
+    passphrase?: string;
+    testnetFlag?: string;
+  };
+  authStatus: 'READY_LIVE' | 'READY_TESTNET' | 'ENV_MISSING' | 'PARTIAL_ENV';
+  quote: ExchangePublicTicker | null;
+}
+
+export interface ExchangeVerificationResult {
+  exchangeId: ExchangeId;
+  name: string;
+  checkedAt: number;
+  publicFeedOk: boolean;
+  publicPrice: number | null;
+  publicLatencyMs: number | null;
+  authAttempted: boolean;
+  authVerified: boolean;
+  environment: 'TESTNET' | 'LIVE' | 'PUBLIC_ONLY';
+  accountSummary: string | null;
+  balancesCount: number | null;
+  statusCode: number | null;
+  detail: string;
 }

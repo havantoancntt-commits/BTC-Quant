@@ -12,6 +12,7 @@ import {
   extractIndicators,
   generateNextSimulatedCandle,
   generateRealisticBTCSeries,
+  getTimeframeMeta,
 } from './engine/indicators';
 import {
   closePositionAtMarket,
@@ -23,12 +24,15 @@ import {
   runPipelineCycle,
   updateRiskAccountOnTradeClose,
 } from './engine/multiAgentEngine';
-import { runSimulationBacktest } from './engine/backtestEngine';
 import type {
   AgentId,
   Candle,
   ClosedTrade,
   DataClassificationStatus,
+  ExchangeConnectorStatus,
+  ExchangeId,
+  ExchangeVerificationResult,
+  ExecutionMode,
   ExecutionOrderRecord,
   FeedHealthStatus,
   FeedHealthTelemetry,
@@ -41,12 +45,14 @@ import type {
   MarketVenue,
   OrderbookLevel,
   PaperReconciliationReport,
+  PendingAutoOrder,
   PipelineCycle,
   PipelineStage,
   Position,
   RiskAccountState,
   RiskEventRecord,
   StrategyConfig,
+  TimeframeKey,
 } from './engine/types';
 import type { CameraPreset } from './three/AgentWarRoomScene';
 import { TopBar, type WorkspaceTab } from './components/TopBar';
@@ -55,16 +61,22 @@ import { BottomDock } from './components/BottomDock';
 import { PipelineDrawer } from './components/PipelineDrawer';
 import { PipelineDeepDiveView } from './components/PipelineDeepDiveView';
 import { BacktestJournalView } from './components/BacktestJournalView';
+import { TradingModeModal } from './components/TradingModeModal';
+import { AlertTriangle, X } from 'lucide-react';
 import {
   StrategyConfigView,
   type CredentialsStatus,
   type SystemLogItem,
 } from './components/StrategyConfigView';
 
+const DISPERSION_ALERT_THRESHOLD_BPS = 50;
+
 const STAGE_SEQUENCE: PipelineStage[] = [
   'INGEST_MARKET',
   'QUANT_CONFLUENCE',
   'ORDERFLOW_SCAN',
+  'LIQUIDITY_HUNT',
+  'REGIME_AUDIT',
   'STRATEGY_SYNTHESIS',
   'RISK_VETO_GATE',
   'EXECUTION_SYNC',
@@ -122,8 +134,16 @@ function formatFeedSourceLabel(source: MarketFeedSource, venue: MarketVenue): st
     case 'binance_futures_rest_live':
     case 'binance_rest_live':
       return `Binance ${venuePrefix} REST`;
+    case 'bybit_live':
+      return `Bybit ${venuePrefix} Live`;
+    case 'okx_live':
+      return `OKX ${venuePrefix} Live`;
+    case 'bitget_live':
+      return 'Bitget Spot Live';
     case 'coinbase_live':
-      return 'Coinbase Spot';
+      return 'Coinbase Spot Live';
+    case 'kraken_live':
+      return 'Kraken Spot Live';
     default:
       return 'Simulated Feed';
   }
@@ -131,6 +151,8 @@ function formatFeedSourceLabel(source: MarketFeedSource, venue: MarketVenue): st
 
 interface LiveFeedSnapshot {
   venue: MarketVenue;
+  exchangeId?: ExchangeId;
+  timeframe?: TimeframeKey;
   source: MarketFeedSource;
   health?: FeedHealthTelemetry;
   candles: Candle[];
@@ -156,7 +178,7 @@ export default function App() {
   const [dataSource, setDataSource] = useState<MarketFeedSource>('quant_engine_sim');
   const [feedHealth, setFeedHealth] = useState<FeedHealthTelemetry | null>(null);
   const [candles, setCandles] = useState<Candle[]>(() =>
-    generateRealisticBTCSeries(120, 92400, 20261115),
+    generateRealisticBTCSeries(120, 92400, 20261115, DEFAULT_STRATEGY_CONFIG.tradingTimeframe),
   );
   const [livePrice, setLivePrice] = useState<number | null>(null);
   const [liveChange24hPct, setLiveChange24hPct] = useState<number | null>(null);
@@ -183,6 +205,7 @@ export default function App() {
     createInitialRiskAccountState(DEFAULT_STRATEGY_CONFIG.initialCapital),
   );
   const [activePosition, setActivePosition] = useState<Position | null>(null);
+  const [pendingAutoOrder, setPendingAutoOrder] = useState<PendingAutoOrder | null>(null);
   const [liveTrades, setLiveTrades] = useState<ClosedTrade[]>([]);
   const [orders, setOrders] = useState<ExecutionOrderRecord[]>([]);
   const [reconciliation, setReconciliation] = useState<PaperReconciliationReport | null>(null);
@@ -191,11 +214,26 @@ export default function App() {
   >(null);
   const [riskEvents, setRiskEvents] = useState<RiskEventRecord[]>([]);
   const [credentials, setCredentials] = useState<CredentialsStatus | null>(null);
+  const [exchangeConnectors, setExchangeConnectors] = useState<ExchangeConnectorStatus[]>([]);
+  const [consensusMedianPrice, setConsensusMedianPrice] = useState<number | null>(null);
+  const [maxDispersionBps, setMaxDispersionBps] = useState<number | null>(null);
+  const [exchangesProbedAt, setExchangesProbedAt] = useState<number | null>(null);
+  const [loadingExchanges, setLoadingExchanges] = useState<boolean>(false);
+  const [verifyingExchangeId, setVerifyingExchangeId] = useState<ExchangeId | null>(null);
+  const [lastExchangeVerification, setLastExchangeVerification] =
+    useState<ExchangeVerificationResult | null>(null);
+  const [liveModalOpen, setLiveModalOpen] = useState<boolean>(false);
+  const [schemaVersion, setSchemaVersion] = useState<number | null>(null);
   const [systemLogs, setSystemLogs] = useState<SystemLogItem[]>([]);
   const [equityHistory, setEquityHistory] = useState<number[]>([
     DEFAULT_STRATEGY_CONFIG.initialCapital,
   ]);
   const [manualRejectionReason, setManualRejectionReason] = useState<string | null>(null);
+  const [liquidityToast, setLiquidityToast] = useState<{
+    dispersionBps: number;
+    triggeredAt: number;
+  } | null>(null);
+  const dismissedDispersionProbeRef = useRef<number | null>(null);
 
   // Gemini Advisory State
   const [geminiAdvisory, setGeminiAdvisory] = useState<GeminiAdvisoryResponse | null>(null);
@@ -208,9 +246,7 @@ export default function App() {
   // 3D War Room Controls
   const [selectedAgentId, setSelectedAgentId] = useState<AgentId | null>(null);
   const [dockCollapsed, setDockCollapsed] = useState<boolean>(false);
-  const [drawerOpen, setDrawerOpen] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
-  );
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [simSpeed, setSimSpeed] = useState<number>(1);
   const [activePreset, setActivePreset] = useState<CameraPreset>('overview');
   const [cameraRequest, setCameraRequest] = useState<{
@@ -222,6 +258,17 @@ export default function App() {
   const cycleCounterRef = useRef<number>(1);
   const stageIdxRef = useRef<number>(0);
   const liveSnapshotRef = useRef<LiveFeedSnapshot | null>(null);
+  const configReqSeqRef = useRef<number>(0);
+  const pendingLimitPositionsRef = useRef<Map<string, Position>>(new Map());
+  const tp1SubmittedPosIdRef = useRef<string | null>(null);
+  const closedSubmittedPosIdRef = useRef<string | null>(null);
+  const lastEvaluatedClosedCandleRef = useRef<number>(0);
+  const lastProtectiveTriggerAtRef = useRef<number>(0);
+  const botRunningRef = useRef<boolean>(botRunning);
+  botRunningRef.current = botRunning;
+  const executeCycleStepRef = useRef<
+    (advanceCandle: boolean, scenarioOverride?: MarketScenario) => void
+  >(() => {});
 
   const stateRef = useRef({
     candles,
@@ -229,6 +276,7 @@ export default function App() {
     equity,
     accountState,
     activePosition,
+    pendingAutoOrder,
     config,
     scenario,
     dataSource,
@@ -239,6 +287,7 @@ export default function App() {
     aggTradeCvdDelta,
     reconciliation,
     htfContext,
+    liveTrades,
   });
   stateRef.current = {
     candles,
@@ -246,6 +295,7 @@ export default function App() {
     equity,
     accountState,
     activePosition,
+    pendingAutoOrder,
     config,
     scenario,
     dataSource,
@@ -256,7 +306,82 @@ export default function App() {
     aggTradeCvdDelta,
     reconciliation,
     htfContext,
+    liveTrades,
   };
+
+  const authSessionRef = useRef<{
+    sessionToken: string;
+    csrfToken: string;
+    expiresAt: number;
+  } | null>(null);
+  const authInflightRef = useRef<Promise<{
+    sessionToken: string;
+    csrfToken: string;
+    expiresAt: number;
+  } | null> | null>(null);
+
+  const ensureOperatorSession = useCallback(async (forceRefresh = false) => {
+    const cached = authSessionRef.current;
+    if (!forceRefresh && cached && Date.now() < cached.expiresAt - 60_000) {
+      return cached;
+    }
+    if (!forceRefresh && authInflightRef.current) {
+      return authInflightRef.current;
+    }
+    authInflightRef.current = (async () => {
+      try {
+        const res = await fetch('/api/auth/session', { credentials: 'include' });
+        if (!res.ok) return null;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          sessionToken?: string;
+          csrfToken?: string;
+          expiresAt?: number;
+        };
+        if (data?.ok && data.sessionToken && data.csrfToken) {
+          const next = {
+            sessionToken: data.sessionToken,
+            csrfToken: data.csrfToken,
+            expiresAt: data.expiresAt ?? Date.now() + 10 * 60 * 60 * 1000,
+          };
+          authSessionRef.current = next;
+          return next;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        authInflightRef.current = null;
+      }
+    })();
+    return authInflightRef.current;
+  }, []);
+
+  const operatorFetch = useCallback(
+    async (url: string, init: RequestInit): Promise<Response> => {
+      const session = await ensureOperatorSession(false);
+      const baseHeaders = new Headers(init.headers);
+      if (!baseHeaders.has('Content-Type') && init.body) {
+        baseHeaders.set('Content-Type', 'application/json');
+      }
+      if (session) {
+        baseHeaders.set('X-Session-Token', session.sessionToken);
+        baseHeaders.set('X-CSRF-Token', session.csrfToken);
+      }
+      let res = await fetch(url, { ...init, credentials: 'include', headers: baseHeaders });
+      if (res.status === 401) {
+        const refreshed = await ensureOperatorSession(true);
+        if (refreshed) {
+          const retryHeaders = new Headers(baseHeaders);
+          retryHeaders.set('X-Session-Token', refreshed.sessionToken);
+          retryHeaders.set('X-CSRF-Token', refreshed.csrfToken);
+          res = await fetch(url, { ...init, credentials: 'include', headers: retryHeaders });
+        }
+      }
+      return res;
+    },
+    [ensureOperatorSession],
+  );
 
   // Sync state transitions to SQLite backend
   const syncServerState = useCallback(
@@ -266,13 +391,12 @@ export default function App() {
       newTrade?: ClosedTrade | null;
       riskEvent?: RiskEventRecord | null;
     }) => {
-      void fetch('/api/state/sync', {
+      void operatorFetch('/api/state/sync', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       }).catch(() => {});
     },
-    [],
+    [operatorFetch],
   );
 
   // Dispatch order to Execution Adapter (SIMULATION / PAPER / TESTNET)
@@ -285,60 +409,85 @@ export default function App() {
       qtyBtc: number;
       referencePrice: number;
       limitPrice?: number;
+      stopLossPrice?: number;
+      takeProfitPrice?: number;
       expiresInMs?: number;
-    }): Promise<ExecutionOrderRecord | null> => {
+      assignedLeverage?: number;
+      reduceOnly?: boolean;
+      orderRole?: 'ENTRY' | 'TP1_PARTIAL' | 'FINAL_EXIT';
+    }): Promise<{ order: ExecutionOrderRecord | null; error: string | null }> => {
       try {
-        const res = await fetch('/api/execution/order', {
+        const res = await operatorFetch('/api/execution/order', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             ...params,
             mode: stateRef.current.config.executionMode,
             venue: stateRef.current.config.marketVenue,
           }),
         });
-        const data = await res.json();
+        const data = (await res.json()) as {
+          ok?: boolean;
+          error?: string;
+          order?: ExecutionOrderRecord;
+          reconciliation?: PaperReconciliationReport;
+        };
         if (data?.order) {
           setOrders((prev) => {
-            const withoutDup = prev.filter((o) => o.clientOrderId !== data.order.clientOrderId);
-            return [data.order, ...withoutDup].slice(0, 50);
+            const withoutDup = prev.filter((o) => o.clientOrderId !== data.order!.clientOrderId);
+            return [data.order!, ...withoutDup].slice(0, 50);
           });
         }
         if (data?.reconciliation) {
           setReconciliation(data.reconciliation);
         }
-        return data?.order ?? null;
+        return {
+          order: data?.order ?? null,
+          error: !res.ok ? (data?.order?.reason ?? data?.error ?? `HTTP ${res.status}`) : null,
+        };
       } catch {
-        return null;
+        return { order: null, error: 'Lỗi mạng khi gửi lệnh tới server.' };
       }
     },
-    [],
+    [operatorFetch],
   );
 
-  const handleCancelOrder = useCallback(async (clientOrderId: string) => {
-    try {
-      const res = await fetch('/api/execution/cancel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ clientOrderId }),
-      });
-      const data = await res.json();
-      if (data?.order) {
-        setOrders((prev) =>
-          prev.map((o) => (o.clientOrderId === clientOrderId ? data.order : o)),
-        );
+  const handleCancelOrder = useCallback(
+    async (clientOrderId: string) => {
+      try {
+        const res = await operatorFetch('/api/execution/cancel', {
+          method: 'POST',
+          body: JSON.stringify({ clientOrderId }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          order?: ExecutionOrderRecord;
+          reconciliation?: PaperReconciliationReport;
+        };
+        if (data?.order) {
+          pendingLimitPositionsRef.current.delete(clientOrderId);
+          setOrders((prev) =>
+            prev.map((o) => (o.clientOrderId === clientOrderId ? data.order! : o)),
+          );
+        }
+        if (data?.reconciliation) {
+          setReconciliation(data.reconciliation);
+        }
+        if (!res.ok || data?.ok === false) {
+          setManualRejectionReason(data?.error ?? 'Không thể hủy lệnh chờ trên sàn/server.');
+        }
+      } catch {
+        setManualRejectionReason('Lỗi mạng khi hủy lệnh chờ.');
       }
-      if (data?.reconciliation) {
-        setReconciliation(data.reconciliation);
-      }
-    } catch {
-      // Ignore transient network errors
-    }
-  }, []);
+    },
+    [operatorFetch],
+  );
 
-  // Hydrate persisted SQLite state + /api/health dependency matrix on mount
+  // Hydrate persisted SQLite state + /api/health dependency matrix + operator session on mount
   useEffect(() => {
     let mounted = true;
+    void ensureOperatorSession(false);
+
     fetch('/api/state')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
@@ -353,6 +502,22 @@ export default function App() {
         }
         if (Array.isArray(data.trades)) {
           setLiveTrades(data.trades);
+          const startCap =
+            data.config?.initialCapital ?? DEFAULT_STRATEGY_CONFIG.initialCapital;
+          const chrono = [...data.trades].sort(
+            (a, b) => (a.closedAt ?? 0) - (b.closedAt ?? 0),
+          );
+          if (chrono.length > 0) {
+            let running = startCap;
+            const rebuilt: number[] = [startCap];
+            for (const t of chrono) {
+              running = Number((running + (t.pnlUsd ?? 0)).toFixed(2));
+              rebuilt.push(running);
+            }
+            setEquityHistory(rebuilt);
+          } else if (typeof data.accountState?.equity === 'number') {
+            setEquityHistory([data.accountState.equity]);
+          }
         }
         if (Array.isArray(data.orders)) {
           setOrders(data.orders);
@@ -379,22 +544,67 @@ export default function App() {
           if (!mounted || !data) return;
           if (data.dependencies) setHealthDependencies(data.dependencies);
           if (data.credentials) setCredentials(data.credentials);
+          if (typeof data.schemaVersion === 'number') setSchemaVersion(data.schemaVersion);
         })
         .catch(() => {});
     };
     fetchHealth();
     const healthTimer = window.setInterval(fetchHealth, 15000);
 
+    fetch('/api/exchanges/status?probe=1')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!mounted || !data?.ok) return;
+        if (Array.isArray(data.connectors)) setExchangeConnectors(data.connectors);
+        if (typeof data.consensusMedianPrice === 'number') {
+          setConsensusMedianPrice(data.consensusMedianPrice);
+        }
+        if (typeof data.maxDispersionBps === 'number') {
+          setMaxDispersionBps(data.maxDispersionBps);
+        }
+        if (typeof data.probedAt === 'number') {
+          setExchangesProbedAt(data.probedAt);
+        }
+      })
+      .catch(() => {});
+
     return () => {
       mounted = false;
       window.clearInterval(healthTimer);
     };
-  }, []);
+  }, [ensureOperatorSession]);
 
-  const initialBacktest = useMemo(
-    () => runSimulationBacktest(config, 360),
-    [config],
-  );
+  useEffect(() => {
+    if (
+      maxDispersionBps === null ||
+      !Number.isFinite(maxDispersionBps) ||
+      maxDispersionBps <= DISPERSION_ALERT_THRESHOLD_BPS
+    ) {
+      dismissedDispersionProbeRef.current = null;
+      setLiquidityToast(null);
+      return;
+    }
+
+    const probeSignature = exchangesProbedAt ?? maxDispersionBps;
+    if (dismissedDispersionProbeRef.current === probeSignature) {
+      return;
+    }
+
+    setLiquidityToast({
+      dispersionBps: maxDispersionBps,
+      triggeredAt: Date.now(),
+    });
+  }, [maxDispersionBps, exchangesProbedAt]);
+
+  useEffect(() => {
+    if (!liquidityToast) return;
+    const timer = window.setTimeout(() => {
+      setLiquidityToast(null);
+    }, 15000);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [liquidityToast]);
 
   const computeCurrentSpreadBps = (bid: number | null, ask: number | null): number => {
     if (bid === null || ask === null || bid <= 0 || ask < bid) return 0;
@@ -415,7 +625,12 @@ export default function App() {
       if (useLiveFeed && liveSnapshotRef.current && liveSnapshotRef.current.candles.length >= 60) {
         nextCandles = liveSnapshotRef.current.candles;
       } else if (advanceCandle && !useLiveFeed) {
-        const newCandle = generateNextSimulatedCandle(s.candles, activeScenario, stepNum);
+        const newCandle = generateNextSimulatedCandle(
+          s.candles,
+          activeScenario,
+          stepNum,
+          s.config.tradingTimeframe,
+        );
         nextCandles = [...s.candles.slice(-199), newCandle];
         setCandles(nextCandles);
       }
@@ -448,6 +663,7 @@ export default function App() {
         fundingRate: liveFunding,
         equity: s.equity,
         activePosition: s.activePosition,
+        pendingAutoOrder: s.pendingAutoOrder,
         config: s.config,
         scenarioHint: activeScenario,
         liveOrderbookImbalance: liveImb,
@@ -458,41 +674,123 @@ export default function App() {
         dataQuality,
         slippageRate: s.config.executionMode === 'SIMULATION' ? 0 : DEFAULT_SLIPPAGE_RATE,
         pendingOrdersMarginUsd: s.reconciliation?.pendingOrdersMarginUsd ?? 0,
+        recentTrades: s.liveTrades,
       });
 
       setCurrentCycle(result.cycle);
       setCycleHistory((prev) => [result.cycle, ...prev].slice(0, 30));
       setActivePosition(result.nextPosition);
+      stateRef.current.activePosition = result.nextPosition;
+      const nextPending = result.nextPendingAutoOrder ?? null;
+      setPendingAutoOrder(nextPending);
+      stateRef.current.pendingAutoOrder = nextPending;
       setEquity(result.equityAfter);
-      if (result.nextAccountState) {
-        setAccountState(result.nextAccountState);
-      }
+      stateRef.current.equity = result.equityAfter;
 
-      // Persist auto trade open/close + execution adapter record
+      const syncedAccount: RiskAccountState = {
+        ...(result.nextAccountState ?? s.accountState),
+        equity: result.equityAfter,
+        peakEquity: Math.max(
+          (result.nextAccountState ?? s.accountState).peakEquity,
+          result.equityAfter,
+        ),
+      };
+      setAccountState(syncedAccount);
+      stateRef.current.accountState = syncedAccount;
+
+      // Persist complete A-Z lifecycle: ENTRY -> TP1 Partial Reduce-Only -> Trailing SL -> FINAL_EXIT Reduce-Only
       const openedNewPosition =
         !s.activePosition &&
         result.nextPosition &&
         (result.cycle.actionTaken === 'OPEN_LONG' || result.cycle.actionTaken === 'OPEN_SHORT');
 
       if (openedNewPosition && result.nextPosition) {
+        const filledFromPendingLimit =
+          s.pendingAutoOrder !== null && result.nextPosition.id === s.pendingAutoOrder.id;
+        tp1SubmittedPosIdRef.current = null;
+        closedSubmittedPosIdRef.current = null;
         void submitExecutionOrder({
           clientOrderId: result.nextPosition.id,
           side: result.nextPosition.side === 'LONG' ? 'BUY' : 'SELL',
           positionSide: result.nextPosition.side,
+          orderType: filledFromPendingLimit ? 'LIMIT' : 'MARKET',
+          limitPrice: filledFromPendingLimit ? result.nextPosition.entryPrice : undefined,
           qtyBtc: result.nextPosition.sizeBtc,
           referencePrice: result.nextPosition.entryPrice,
+          stopLossPrice: result.nextPosition.stopLoss,
+          takeProfitPrice: result.nextPosition.takeProfit1,
+          assignedLeverage:
+            result.nextPosition.leverageUsed ?? result.cycle.risk.assignedLeverage,
+          orderRole: 'ENTRY',
         });
         syncServerState({
-          accountState: result.nextAccountState ?? s.accountState,
+          accountState: syncedAccount,
+          activePosition: result.nextPosition,
+        });
+      }
+
+      const hitTp1ThisCycle =
+        s.activePosition &&
+        !s.activePosition.tp1Hit &&
+        result.nextPosition?.tp1Hit &&
+        result.nextPosition.id === s.activePosition.id;
+
+      if (hitTp1ThisCycle && result.nextPosition && s.activePosition) {
+        const closedPartialQty = Number(
+          Math.max(0, s.activePosition.remainingBtc - result.nextPosition.remainingBtc).toFixed(4),
+        );
+        if (closedPartialQty > 0 && tp1SubmittedPosIdRef.current !== result.nextPosition.id) {
+          tp1SubmittedPosIdRef.current = result.nextPosition.id;
+          void submitExecutionOrder({
+            clientOrderId: `${result.nextPosition.id}-TP1`,
+            side: result.nextPosition.side === 'LONG' ? 'SELL' : 'BUY',
+            positionSide: result.nextPosition.side,
+            orderType: 'MARKET',
+            qtyBtc: closedPartialQty,
+            referencePrice: result.nextPosition.takeProfit1,
+            reduceOnly: true,
+            orderRole: 'TP1_PARTIAL',
+          });
+        }
+        syncServerState({
+          accountState: syncedAccount,
+          activePosition: result.nextPosition,
+        });
+      } else if (
+        s.activePosition &&
+        result.nextPosition &&
+        result.nextPosition.id === s.activePosition.id &&
+        result.nextPosition.stopLoss !== s.activePosition.stopLoss
+      ) {
+        syncServerState({
+          accountState: syncedAccount,
           activePosition: result.nextPosition,
         });
       }
 
       if (result.closedTrade) {
+        if (closedSubmittedPosIdRef.current !== result.closedTrade.id) {
+          closedSubmittedPosIdRef.current = result.closedTrade.id;
+          const exitQty = s.activePosition
+            ? s.activePosition.remainingBtc
+            : result.closedTrade.sizeBtc;
+          if (exitQty > 0) {
+            void submitExecutionOrder({
+              clientOrderId: `${result.closedTrade.id}-EXIT`,
+              side: result.closedTrade.side === 'LONG' ? 'SELL' : 'BUY',
+              positionSide: result.closedTrade.side,
+              orderType: 'MARKET',
+              qtyBtc: exitQty,
+              referencePrice: result.closedTrade.exitPrice,
+              reduceOnly: true,
+              orderRole: 'FINAL_EXIT',
+            });
+          }
+        }
         setLiveTrades((prev) => [result.closedTrade!, ...prev]);
         setEquityHistory((prev) => [...prev, result.equityAfter]);
         syncServerState({
-          accountState: result.nextAccountState ?? s.accountState,
+          accountState: syncedAccount,
           activePosition: result.nextPosition,
           newTrade: result.closedTrade,
         });
@@ -500,9 +798,36 @@ export default function App() {
     },
     [submitExecutionOrder, syncServerState],
   );
+  executeCycleStepRef.current = executeCycleStep;
 
-  // Hydrate market & subscribe to SSE for selected venue (BINANCE_SPOT vs BINANCE_FUTURES)
+  // Hydrate market & subscribe to SSE for selected exchange + venue + trading timeframe
   const selectedVenue = config.marketVenue;
+  const selectedExchangeId: ExchangeId = config.exchangeId ?? 'binance';
+  const selectedTimeframe: TimeframeKey = config.tradingTimeframe ?? '15m';
+  const prevTfRef = useRef<TimeframeKey>(selectedTimeframe);
+  const prevExRef = useRef<ExchangeId>(selectedExchangeId);
+
+  useEffect(() => {
+    if (prevTfRef.current !== selectedTimeframe || prevExRef.current !== selectedExchangeId) {
+      prevTfRef.current = selectedTimeframe;
+      prevExRef.current = selectedExchangeId;
+      setPendingAutoOrder(null);
+      stateRef.current.pendingAutoOrder = null;
+      if (
+        liveSnapshotRef.current?.timeframe !== selectedTimeframe ||
+        liveSnapshotRef.current?.exchangeId !== selectedExchangeId
+      ) {
+        liveSnapshotRef.current = null;
+      }
+      if (stateRef.current.scenario !== 'auto_live' || stateRef.current.dataSource === 'quant_engine_sim') {
+        const anchor = stateRef.current.candles[stateRef.current.candles.length - 1]?.close ?? 92400;
+        const seeded = generateRealisticBTCSeries(120, anchor, 20261115, selectedTimeframe);
+        setCandles(seeded);
+        stateRef.current.candles = seeded;
+      }
+    }
+  }, [selectedTimeframe, selectedExchangeId]);
+
   useEffect(() => {
     let mounted = true;
     let eventSource: EventSource | null = null;
@@ -511,6 +836,7 @@ export default function App() {
     const hydrateMarketPayload = (
       data: {
         venue?: MarketVenue;
+        exchangeId?: ExchangeId;
         source: MarketFeedSource;
         health?: FeedHealthTelemetry;
         candles?: Candle[];
@@ -530,6 +856,9 @@ export default function App() {
       },
       runInitialCycle: boolean,
     ): boolean => {
+      if (data.health?.timeframe && data.health.timeframe !== selectedTimeframe) {
+        return false;
+      }
       if (!mounted || data.source === 'quant_engine_sim' || !data.candles || data.candles.length < 60) {
         if (data.health) setFeedHealth(data.health);
         return false;
@@ -540,6 +869,8 @@ export default function App() {
         (Array.isArray(data.orderbookBids) && data.orderbookBids.length > 0);
       const snap: LiveFeedSnapshot = {
         venue: data.venue ?? selectedVenue,
+        exchangeId: data.exchangeId ?? data.health?.exchangeId ?? selectedExchangeId,
+        timeframe: data.health?.timeframe ?? selectedTimeframe,
         source: data.source,
         health: data.health,
         candles: data.candles,
@@ -599,10 +930,14 @@ export default function App() {
           htfContext: snap.htfContext,
           accountState: s.accountState,
           dataQuality: snap.health?.status ?? 'HEALTHY',
+          pendingAutoOrder: null,
         });
         setCurrentCycle(firstRun.cycle);
         setCycleHistory((prev) => [firstRun.cycle, ...prev].slice(0, 30));
         setActivePosition(firstRun.nextPosition);
+        const firstPending = firstRun.nextPendingAutoOrder ?? null;
+        setPendingAutoOrder(firstPending);
+        stateRef.current.pendingAutoOrder = firstPending;
         setEquity(firstRun.equityAfter);
       }
       return true;
@@ -610,6 +945,7 @@ export default function App() {
 
     const applyLiveTick = (tick: {
       venue?: MarketVenue;
+      exchangeId?: ExchangeId;
       source?: MarketFeedSource;
       health?: FeedHealthTelemetry;
       price?: number;
@@ -626,16 +962,135 @@ export default function App() {
       htfContext?: HtfContext;
       updatedAt?: number;
       latestCandle?: Candle | null;
+      matchedPaperOrders?: ExecutionOrderRecord[];
+      reconciliation?: PaperReconciliationReport;
     }) => {
       if (!mounted) return;
+      if (Array.isArray(tick.matchedPaperOrders) && tick.matchedPaperOrders.length > 0) {
+        const matchedMap = new Map(tick.matchedPaperOrders.map((o) => [o.clientOrderId, o]));
+        setOrders((prev) => {
+          const updated = prev.map((o) => matchedMap.get(o.clientOrderId) ?? o);
+          for (const mo of tick.matchedPaperOrders!) {
+            if (!prev.some((o) => o.clientOrderId === mo.clientOrderId)) {
+              updated.unshift(mo);
+            }
+          }
+          return updated.slice(0, 50);
+        });
+
+        // Promote newly filled resting Paper/Simulation Limit order into activePosition
+        for (const mo of tick.matchedPaperOrders) {
+          if (mo.status === 'CANCELED' || mo.status === 'EXPIRED' || mo.status === 'REJECTED') {
+            pendingLimitPositionsRef.current.delete(mo.clientOrderId);
+            continue;
+          }
+          if (
+            mo.orderType === 'LIMIT' &&
+            (mo.status === 'FILLED' || mo.status === 'SIMULATED') &&
+            !stateRef.current.activePosition
+          ) {
+            const fillPx = mo.executedPrice ?? mo.limitPrice ?? mo.requestedPrice;
+            const qty = mo.executedQtyBtc > 0 ? mo.executedQtyBtc : mo.requestedQtyBtc;
+            if (fillPx > 0 && qty > 0) {
+              const template = pendingLimitPositionsRef.current.get(mo.clientOrderId);
+              pendingLimitPositionsRef.current.delete(mo.clientOrderId);
+              const s = stateRef.current;
+              const isLong = mo.positionSide === 'LONG';
+              const atrFallback = Math.max(fillPx * 0.008, 120);
+              const slDist = template
+                ? Math.abs(template.entryPrice - template.initialStopLoss)
+                : atrFallback * 1.4;
+              const tp1Dist = template
+                ? Math.abs(template.takeProfit1 - template.entryPrice)
+                : slDist * 1.45;
+              const tp2Dist = template
+                ? Math.abs(template.takeProfit2 - template.entryPrice)
+                : slDist * 2.55;
+              const effLev =
+                template?.leverageUsed ??
+                (mo.venue === 'BINANCE_SPOT' ? 1 : Math.max(1, s.config.maxLeverage));
+              const notional = Number((fillPx * qty).toFixed(2));
+              const liqPrice =
+                mo.venue === 'BINANCE_FUTURES' && effLev > 1
+                  ? Number(
+                      (isLong
+                        ? Math.max(0.01, fillPx * (1 - 1 / effLev + 0.005))
+                        : fillPx * (1 + 1 / effLev - 0.005)
+                      ).toFixed(2),
+                    )
+                  : null;
+              const promoted: Position = {
+                id: mo.clientOrderId,
+                side: mo.positionSide,
+                entryPrice: fillPx,
+                currentPrice: fillPx,
+                stopLoss: Number((isLong ? Math.max(0.01, fillPx - slDist) : fillPx + slDist).toFixed(2)),
+                initialStopLoss: Number((isLong ? Math.max(0.01, fillPx - slDist) : fillPx + slDist).toFixed(2)),
+                takeProfit1: Number((isLong ? fillPx + tp1Dist : Math.max(0.01, fillPx - tp1Dist)).toFixed(2)),
+                takeProfit2: Number((isLong ? fillPx + tp2Dist : Math.max(0.01, fillPx - tp2Dist)).toFixed(2)),
+                liquidationPrice: template?.liquidationPrice ?? liqPrice,
+                marginUsedUsd: template?.marginUsedUsd ?? Number((notional / effLev).toFixed(2)),
+                leverageUsed: effLev,
+                sizeBtc: qty,
+                remainingBtc: qty,
+                notionalUsd: notional,
+                tp1Hit: false,
+                realizedPartialPnl: -mo.feeUsd,
+                feesPaidUsd: mo.feeUsd,
+                fundingPaidUsd: 0,
+                slippagePaidUsd: 0,
+                unrealizedPnl: 0,
+                unrealizedPnlPct: 0,
+                openedAt: mo.updatedAt,
+                openedCandleTime: s.candles[s.candles.length - 1]?.time ?? mo.updatedAt,
+                consensusScore: template?.consensusScore ?? 70,
+                regime: template?.regime ?? 'Tích lũy Nén Biến động',
+                executionMode: mo.mode,
+                venue: mo.venue,
+              };
+              const nextEq = Number((s.equity - mo.feeUsd).toFixed(2));
+              const nextAcc: RiskAccountState = {
+                ...s.accountState,
+                equity: nextEq,
+                lastOrderAt: mo.updatedAt,
+              };
+              stateRef.current.activePosition = promoted;
+              stateRef.current.equity = nextEq;
+              stateRef.current.accountState = nextAcc;
+              setActivePosition(promoted);
+              setEquity(nextEq);
+              setAccountState(nextAcc);
+              syncServerState({
+                accountState: nextAcc,
+                activePosition: promoted,
+              });
+            }
+          }
+        }
+      }
+      if (tick.reconciliation) {
+        setReconciliation(tick.reconciliation);
+      }
+      if (tick.health?.timeframe && tick.health.timeframe !== selectedTimeframe) return;
+      const tickEx = tick.exchangeId ?? tick.health?.exchangeId;
+      if (tickEx && tickEx !== (stateRef.current.config.exchangeId ?? 'binance')) return;
       if (tick.health) setFeedHealth(tick.health);
       if (!tick.source || tick.source === 'quant_engine_sim') return;
       if (tick.venue && tick.venue !== stateRef.current.config.marketVenue) return;
 
       const prevSnap = liveSnapshotRef.current;
-      if ((!prevSnap || prevSnap.venue !== selectedVenue || prevSnap.candles.length < 60) && !backfillingHistory) {
+      if (
+        (!prevSnap ||
+          prevSnap.venue !== selectedVenue ||
+          prevSnap.exchangeId !== selectedExchangeId ||
+          prevSnap.timeframe !== selectedTimeframe ||
+          prevSnap.candles.length < 60) &&
+        !backfillingHistory
+      ) {
         backfillingHistory = true;
-        fetch(`/api/btc-market?venue=${encodeURIComponent(selectedVenue)}`)
+        fetch(
+          `/api/btc-market?venue=${encodeURIComponent(selectedVenue)}&exchangeId=${encodeURIComponent(selectedExchangeId)}&interval=${encodeURIComponent(selectedTimeframe)}`,
+        )
           .then((r) => (r.ok ? r.json() : null))
           .then((payload) => {
             if (payload) hydrateMarketPayload(payload, false);
@@ -646,7 +1101,12 @@ export default function App() {
           });
       }
 
-      let nextCandles = prevSnap?.venue === selectedVenue ? prevSnap.candles : [];
+      let nextCandles =
+        prevSnap?.venue === selectedVenue &&
+        prevSnap?.exchangeId === selectedExchangeId &&
+        prevSnap?.timeframe === selectedTimeframe
+          ? prevSnap.candles
+          : [];
       if (tick.latestCandle && Number.isFinite(tick.latestCandle.close)) {
         const incoming = tick.latestCandle;
         const last = nextCandles[nextCandles.length - 1];
@@ -676,6 +1136,8 @@ export default function App() {
 
       const updatedSnap: LiveFeedSnapshot = {
         venue: tick.venue ?? selectedVenue,
+        exchangeId: tickEx ?? selectedExchangeId,
+        timeframe: tick.health?.timeframe ?? selectedTimeframe,
         source: tick.source,
         health: tick.health ?? prevSnap?.health,
         candles: nextCandles,
@@ -750,6 +1212,41 @@ export default function App() {
                 : 0,
           };
         });
+
+        // Immediate event-driven A-Z auto trigger on closed bar or live protective SL/TP touch
+        if (botRunningRef.current && updatedSnap.candles.length >= 60) {
+          const latestBar = updatedSnap.candles[updatedSnap.candles.length - 1];
+          const prevBar = updatedSnap.candles[updatedSnap.candles.length - 2];
+          const closedTime =
+            latestBar?.isClosed === true ? latestBar.time : (prevBar?.time ?? 0);
+          const pos = stateRef.current.activePosition;
+          const isLongPos = pos?.side === 'LONG';
+          const liveHitStop =
+            pos &&
+            updatedSnap.price > 0 &&
+            (isLongPos ? updatedSnap.price <= pos.stopLoss : updatedSnap.price >= pos.stopLoss);
+          const liveHitTp =
+            pos &&
+            updatedSnap.price > 0 &&
+            ((!pos.tp1Hit &&
+              (isLongPos ? updatedSnap.price >= pos.takeProfit1 : updatedSnap.price <= pos.takeProfit1)) ||
+              (isLongPos ? updatedSnap.price >= pos.takeProfit2 : updatedSnap.price <= pos.takeProfit2));
+
+          const nowMs = Date.now();
+          if (
+            (liveHitStop || liveHitTp) &&
+            nowMs - lastProtectiveTriggerAtRef.current > 1500
+          ) {
+            lastProtectiveTriggerAtRef.current = nowMs;
+            queueMicrotask(() => executeCycleStepRef.current(false));
+          } else if (
+            stateRef.current.config.autoExecute &&
+            closedTime > lastEvaluatedClosedCandleRef.current
+          ) {
+            lastEvaluatedClosedCandleRef.current = closedTime;
+            queueMicrotask(() => executeCycleStepRef.current(false));
+          }
+        }
       }
     };
 
@@ -758,9 +1255,12 @@ export default function App() {
       try {
         const controller = new AbortController();
         const timer = window.setTimeout(() => controller.abort(), 3500);
-        const res = await fetch(`/api/btc-market?venue=${encodeURIComponent(selectedVenue)}`, {
-          signal: controller.signal,
-        });
+        const res = await fetch(
+          `/api/btc-market?venue=${encodeURIComponent(selectedVenue)}&exchangeId=${encodeURIComponent(selectedExchangeId)}&interval=${encodeURIComponent(selectedTimeframe)}`,
+          {
+            signal: controller.signal,
+          },
+        );
         window.clearTimeout(timer);
         if (res.ok && mounted) {
           const data = await res.json();
@@ -775,7 +1275,9 @@ export default function App() {
       }
 
       if (mounted && typeof EventSource !== 'undefined') {
-        eventSource = new EventSource(`/api/btc-stream?venue=${encodeURIComponent(selectedVenue)}`);
+        eventSource = new EventSource(
+          `/api/btc-stream?venue=${encodeURIComponent(selectedVenue)}&exchangeId=${encodeURIComponent(selectedExchangeId)}&interval=${encodeURIComponent(selectedTimeframe)}`,
+        );
         eventSource.onmessage = (event) => {
           try {
             const parsed = JSON.parse(event.data);
@@ -794,7 +1296,7 @@ export default function App() {
         eventSource.close();
       }
     };
-  }, [executeCycleStep, selectedVenue]);
+  }, [executeCycleStep, selectedVenue, selectedExchangeId, selectedTimeframe]);
 
   // Continuous multi-agent pipeline pacing loop
   useEffect(() => {
@@ -813,15 +1315,23 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [botRunning, simSpeed, executeCycleStep]);
 
-  // Keyboard shortcut 'H' to toggle bottom 3D control dock
+  // Keyboard shortcuts: 'H' toggles 3D control dock, 'C' toggles Council/Order drawer, 'Escape' closes drawer
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
-        e.key.toLowerCase() === 'h' &&
-        !(e.target instanceof HTMLInputElement) &&
-        !(e.target instanceof HTMLSelectElement)
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLSelectElement ||
+        e.target instanceof HTMLTextAreaElement
       ) {
+        return;
+      }
+      const k = e.key.toLowerCase();
+      if (k === 'h') {
         setDockCollapsed((v) => !v);
+      } else if (k === 'c') {
+        setDrawerOpen((v) => !v);
+      } else if (e.key === 'Escape') {
+        setDrawerOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -831,7 +1341,6 @@ export default function App() {
   const handleSelectAgent = useCallback((agentId: AgentId | null) => {
     setSelectedAgentId(agentId);
     if (agentId) {
-      setDrawerOpen(true);
       setActivePreset('agent_focus');
       setCameraRequest((prev) => ({
         preset: 'agent_focus',
@@ -887,7 +1396,11 @@ export default function App() {
   );
 
   const handleUpdateConfig = useCallback(
-    (nextCfg: StrategyConfig) => {
+    (nextOrUpdater: StrategyConfig | ((prev: StrategyConfig) => StrategyConfig)) => {
+      const prevCfg = stateRef.current.config;
+      const nextCfg =
+        typeof nextOrUpdater === 'function' ? nextOrUpdater(prevCfg) : nextOrUpdater;
+      stateRef.current.config = nextCfg;
       setConfig(nextCfg);
       if (liveTrades.length === 0 && !activePosition) {
         setEquity(nextCfg.initialCapital);
@@ -900,18 +1413,149 @@ export default function App() {
           weeklyStartEquity: nextCfg.initialCapital,
         }));
       }
-      void fetch('/api/config', {
+      const sizingChanged =
+        prevCfg.sizingMethod !== nextCfg.sizingMethod ||
+        prevCfg.riskPerTradePct !== nextCfg.riskPerTradePct ||
+        prevCfg.maxLeverage !== nextCfg.maxLeverage ||
+        prevCfg.dynamicLeverageEnabled !== nextCfg.dynamicLeverageEnabled ||
+        prevCfg.marketVenue !== nextCfg.marketVenue;
+      if (sizingChanged && stateRef.current.candles.length >= 25) {
+        window.setTimeout(() => {
+          executeCycleStepRef.current?.(false);
+        }, 0);
+      }
+      const reqSeq = ++configReqSeqRef.current;
+      void operatorFetch('/api/config', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(nextCfg),
       })
         .then((r) => (r.ok ? r.json() : null))
         .then((res) => {
-          if (res?.config) setConfig(res.config);
+          if (res?.config && reqSeq === configReqSeqRef.current) {
+            stateRef.current.config = res.config;
+            setConfig(res.config);
+          }
         })
         .catch(() => {});
     },
-    [liveTrades.length, activePosition],
+    [liveTrades.length, activePosition, operatorFetch],
+  );
+
+  const handleChangeTimeframe = useCallback(
+    (nextTf: TimeframeKey) => {
+      handleUpdateConfig((prev) => ({
+        ...prev,
+        tradingTimeframe: nextTf,
+      }));
+    },
+    [handleUpdateConfig],
+  );
+
+  const handleToggleAutoExecute = useCallback(() => {
+    handleUpdateConfig((prev) => ({
+      ...prev,
+      autoExecute: !prev.autoExecute,
+    }));
+  }, [handleUpdateConfig]);
+
+  const applyExecutionModeImmediate = useCallback(
+    (nextMode: ExecutionMode) => {
+      handleUpdateConfig((prev) => ({
+        ...prev,
+        executionMode: nextMode,
+      }));
+      if (nextMode === 'PAPER' || nextMode === 'TESTNET' || nextMode === 'LIVE') {
+        if (stateRef.current.scenario !== 'auto_live') {
+          setScenario('auto_live');
+          stateRef.current.scenario = 'auto_live';
+        }
+      }
+    },
+    [handleUpdateConfig],
+  );
+
+  const handleSelectExecutionMode = useCallback(
+    (nextMode: ExecutionMode) => {
+      if (nextMode === 'LIVE') {
+        setLiveModalOpen(true);
+        return;
+      }
+      applyExecutionModeImmediate(nextMode);
+    },
+    [applyExecutionModeImmediate],
+  );
+
+  const handleSelectExchangeFeed = useCallback(
+    (exchangeId: ExchangeId) => {
+      setScenario('auto_live');
+      stateRef.current.scenario = 'auto_live';
+      handleUpdateConfig((prev) => ({
+        ...prev,
+        exchangeId,
+        marketVenue:
+          exchangeId === 'coinbase' || exchangeId === 'kraken' || exchangeId === 'bitget'
+            ? 'BINANCE_SPOT'
+            : prev.marketVenue,
+      }));
+    },
+    [handleUpdateConfig],
+  );
+
+  const handleSwitchToFutures = useCallback(() => {
+    setManualRejectionReason(null);
+    handleUpdateConfig((prev) => ({
+      ...prev,
+      marketVenue: 'BINANCE_FUTURES',
+      maxLeverage: Math.max(2, prev.maxLeverage || 3),
+    }));
+  }, [handleUpdateConfig]);
+
+  const handleRefreshAllExchanges = useCallback(async () => {
+    setLoadingExchanges(true);
+    try {
+      const res = await fetch('/api/exchanges/status?probe=1&refresh=1');
+      const data = await res.json();
+      if (data?.ok) {
+        if (Array.isArray(data.connectors)) setExchangeConnectors(data.connectors);
+        if (typeof data.consensusMedianPrice === 'number') {
+          setConsensusMedianPrice(data.consensusMedianPrice);
+        }
+        if (typeof data.maxDispersionBps === 'number') {
+          setMaxDispersionBps(data.maxDispersionBps);
+        }
+        if (typeof data.probedAt === 'number') {
+          setExchangesProbedAt(data.probedAt);
+        }
+      }
+    } catch {
+      // ignore transient network errors
+    } finally {
+      setLoadingExchanges(false);
+    }
+  }, []);
+
+  const handleVerifyExchange = useCallback(
+    async (exchangeId: ExchangeId) => {
+      setVerifyingExchangeId(exchangeId);
+      try {
+        const res = await operatorFetch('/api/exchanges/verify', {
+          method: 'POST',
+          body: JSON.stringify({ exchangeId }),
+        });
+        const data = await res.json();
+        if (data?.verification) {
+          setLastExchangeVerification(data.verification);
+        }
+        if (Array.isArray(data?.connectors)) {
+          setExchangeConnectors(data.connectors);
+        }
+      } catch {
+        // ignore transient errors
+      } finally {
+        setVerifyingExchangeId(null);
+      }
+    },
+    [operatorFetch],
   );
 
   const handleToggleEmergencyStop = useCallback(() => {
@@ -922,6 +1566,10 @@ export default function App() {
     };
     setAccountState(nextAcc);
     stateRef.current.accountState = nextAcc;
+    if (nextActive) {
+      setPendingAutoOrder(null);
+      stateRef.current.pendingAutoOrder = null;
+    }
 
     const ev: RiskEventRecord = {
       id: `EV-KILL-${Date.now()}`,
@@ -933,31 +1581,50 @@ export default function App() {
     };
     setRiskEvents((prev) => [ev, ...prev].slice(0, 40));
 
-    void fetch('/api/risk/emergency-stop', {
+    void operatorFetch('/api/risk/emergency-stop', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ active: nextActive }),
     }).catch(() => {});
+  }, [operatorFetch]);
+
+  const handleCancelPendingAutoOrder = useCallback(() => {
+    const cancelled = stateRef.current.pendingAutoOrder;
+    setPendingAutoOrder(null);
+    stateRef.current.pendingAutoOrder = null;
+    if (cancelled) {
+      setCurrentCycle((prev) =>
+        prev
+          ? {
+              ...prev,
+              pendingAutoOrder: null,
+              actionTaken: 'NO_SETUP',
+              actionNote: `Người vận hành đã hủy lệnh chờ Pullback Maker ${cancelled.side} @ $${cancelled.limitPrice.toLocaleString('en-US')}.`,
+            }
+          : prev,
+      );
+    }
   }, []);
 
   const handleResetSession = useCallback(() => {
     const cap = stateRef.current.config.initialCapital;
     const freshAcc = createInitialRiskAccountState(cap);
+    pendingLimitPositionsRef.current.clear();
     setAccountState(freshAcc);
     setEquity(cap);
     setActivePosition(null);
+    setPendingAutoOrder(null);
+    stateRef.current.pendingAutoOrder = null;
     setLiveTrades([]);
     setOrders([]);
     setRiskEvents([]);
     setEquityHistory([cap]);
     setManualRejectionReason(null);
 
-    void fetch('/api/risk/reset', {
+    void operatorFetch('/api/risk/reset', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ initialCapital: cap }),
     }).catch(() => {});
-  }, []);
+  }, [operatorFetch]);
 
   // Manual LONG / SHORT strictly gated by Risk Guardian WITHOUT consensus inflation (supports MARKET + LIMIT)
   const handleOpenManualOrder = useCallback(
@@ -970,7 +1637,7 @@ export default function App() {
       const orderType = options?.orderType === 'LIMIT' ? 'LIMIT' : 'MARKET';
       const limitPrice = options?.limitPrice;
       if (orderType === 'LIMIT' && (!limitPrice || !Number.isFinite(limitPrice) || limitPrice <= 0)) {
-        setManualRejectionReason('Giá Limit phải lớn hơn 0.');
+        setManualRejectionReason('Giá Limit phải lớn hơn 0 USDT.');
         return;
       }
 
@@ -995,6 +1662,8 @@ export default function App() {
       const result = createManualPosition({
         id: `TRD-${stepNum.toString().padStart(4, '0')}`,
         side,
+        orderType,
+        limitPrice,
         candles: s.candles,
         fundingRate: s.config.marketVenue === 'BINANCE_FUTURES' ? s.fundingRate : null,
         equity: s.equity,
@@ -1034,7 +1703,8 @@ export default function App() {
         ((side === 'LONG' && limitPrice < refPrice) || (side === 'SHORT' && limitPrice > refPrice));
 
       if (isRestingLimit && limitPrice !== undefined) {
-        const orderRecord = await submitExecutionOrder({
+        pendingLimitPositionsRef.current.set(result.position.id, result.position);
+        const { order: orderRecord, error: orderError } = await submitExecutionOrder({
           clientOrderId: result.position.id,
           side: side === 'LONG' ? 'BUY' : 'SELL',
           positionSide: side,
@@ -1042,8 +1712,54 @@ export default function App() {
           qtyBtc: result.position.sizeBtc,
           referencePrice: refPrice,
           limitPrice,
+          stopLossPrice: result.position.stopLoss,
+          takeProfitPrice: result.position.takeProfit1,
           expiresInMs: 3600_000,
+          assignedLeverage:
+            result.position.leverageUsed ?? result.riskEvaluation.assignedLeverage,
+          orderRole: 'ENTRY',
         });
+
+        if (!orderRecord || orderRecord.status === 'REJECTED') {
+          pendingLimitPositionsRef.current.delete(result.position.id);
+          const rejectMsg =
+            orderRecord?.reason ?? orderError ?? 'Server từ chối đặt lệnh chờ LIMIT.';
+          setManualRejectionReason(rejectMsg);
+          const ev: RiskEventRecord = {
+            id: `EV-MAN-SRV-${Date.now()}`,
+            eventType: 'MANUAL_REJECTED',
+            message: `Từ chối Limit ${side}: ${rejectMsg}`,
+            createdAt: Date.now(),
+          };
+          setRiskEvents((prev) => [ev, ...prev].slice(0, 40));
+          return;
+        }
+
+        // Handle edge case where price crossed Limit during dispatch and filled immediately
+        if (orderRecord.status === 'FILLED' || orderRecord.status === 'SIMULATED') {
+          pendingLimitPositionsRef.current.delete(result.position.id);
+          tp1SubmittedPosIdRef.current = null;
+          closedSubmittedPosIdRef.current = null;
+          const fillPx = orderRecord.executedPrice ?? result.position.entryPrice;
+          const promoted: Position = {
+            ...result.position,
+            entryPrice: fillPx,
+            currentPrice: fillPx,
+            feesPaidUsd: orderRecord.feeUsd,
+            realizedPartialPnl: -orderRecord.feeUsd,
+          };
+          const nextEq = Number((s.equity - orderRecord.feeUsd).toFixed(2));
+          const nextAcc: RiskAccountState = { ...s.accountState, equity: nextEq, lastOrderAt: promoted.openedAt };
+          setEquity(nextEq);
+          stateRef.current.equity = nextEq;
+          setAccountState(nextAcc);
+          stateRef.current.accountState = nextAcc;
+          setActivePosition(promoted);
+          stateRef.current.activePosition = promoted;
+          syncServerState({ accountState: nextAcc, activePosition: promoted });
+          return;
+        }
+
         setActiveStage('EXECUTION_SYNC');
         stageIdxRef.current = STAGE_SEQUENCE.length - 1;
         setCurrentCycle((prev) => {
@@ -1052,7 +1768,7 @@ export default function App() {
             ...prev,
             cycleId: stepNum,
             stage: 'EXECUTION_SYNC',
-            actionNote: `Đặt lệnh chờ LIMIT ${side} ${result.position!.sizeBtc} BTC @ $${limitPrice.toLocaleString('en-US')} (${orderRecord?.status ?? 'NEW'}).`,
+            actionNote: `Đặt lệnh chờ LIMIT ${side} ${result.position!.sizeBtc} BTC @ $${limitPrice.toLocaleString('en-US')} (${orderRecord.status}).`,
           };
           setCycleHistory((hist) => [updated, ...hist].slice(0, 30));
           return updated;
@@ -1064,8 +1780,11 @@ export default function App() {
       const nextEq = result.equityAfter;
       const nextAcc: RiskAccountState = {
         ...s.accountState,
+        equity: nextEq,
         lastOrderAt: newPos.openedAt,
       };
+      tp1SubmittedPosIdRef.current = null;
+      closedSubmittedPosIdRef.current = null;
 
       setEquity(nextEq);
       stateRef.current.equity = nextEq;
@@ -1084,6 +1803,10 @@ export default function App() {
         qtyBtc: newPos.sizeBtc,
         referencePrice: newPos.entryPrice,
         limitPrice,
+        stopLossPrice: newPos.stopLoss,
+        takeProfitPrice: newPos.takeProfit1,
+        assignedLeverage: newPos.leverageUsed ?? result.riskEvaluation.assignedLeverage,
+        orderRole: 'ENTRY',
       });
       syncServerState({
         accountState: nextAcc,
@@ -1097,7 +1820,7 @@ export default function App() {
           cycleId: stepNum,
           stage: 'EXECUTION_SYNC',
           actionTaken: side === 'LONG' ? 'OPEN_LONG' : 'OPEN_SHORT',
-          actionNote: `Khớp lệnh thủ công ${side} ${newPos.sizeBtc} BTC @ $${newPos.entryPrice.toLocaleString('en-US')} · SL $${newPos.stopLoss.toLocaleString('en-US')}.`,
+          actionNote: `Khớp lệnh thủ công ${side} ${newPos.sizeBtc} BTC @ $${newPos.entryPrice.toLocaleString('en-US')} (${newPos.leverageUsed ?? result.riskEvaluation.assignedLeverage}x) · SL $${newPos.stopLoss.toLocaleString('en-US')}.`,
         };
         setCycleHistory((hist) => [updated, ...hist].slice(0, 30));
         return updated;
@@ -1109,17 +1832,18 @@ export default function App() {
   const handleClosePosition = useCallback(
     (closeRatio: 0.5 | 1) => {
       const s = stateRef.current;
-      if (!s.activePosition) return;
+      const prevPos = s.activePosition;
+      if (!prevPos) return;
 
       const useLiveFeed =
         s.scenario === 'auto_live' && s.dataSource !== 'quant_engine_sim';
       const exitPrice =
         useLiveFeed && liveSnapshotRef.current?.price
           ? liveSnapshotRef.current.price
-          : s.candles[s.candles.length - 1]?.close ?? s.activePosition.currentPrice;
+          : s.candles[s.candles.length - 1]?.close ?? prevPos.currentPrice;
 
       const res = closePositionAtMarket({
-        position: s.activePosition,
+        position: prevPos,
         exitPrice,
         equity: s.equity,
         closeRatio,
@@ -1132,7 +1856,33 @@ export default function App() {
       setEquity(res.equityAfter);
       stateRef.current.equity = res.equityAfter;
 
-      let nextAcc = s.accountState;
+      let nextAcc: RiskAccountState = {
+        ...s.accountState,
+        equity: res.equityAfter,
+        peakEquity: Math.max(s.accountState.peakEquity, res.equityAfter),
+      };
+
+      if (closeRatio === 0.5 && res.nextPosition?.tp1Hit) {
+        const closedPartialQty = Number(
+          Math.max(0, prevPos.remainingBtc - res.nextPosition.remainingBtc).toFixed(4),
+        );
+        if (closedPartialQty > 0 && tp1SubmittedPosIdRef.current !== prevPos.id) {
+          tp1SubmittedPosIdRef.current = prevPos.id;
+          void submitExecutionOrder({
+            clientOrderId: `${prevPos.id}-TP1`,
+            side: prevPos.side === 'LONG' ? 'SELL' : 'BUY',
+            positionSide: prevPos.side,
+            orderType: 'MARKET',
+            qtyBtc: closedPartialQty,
+            referencePrice: exitPrice,
+            reduceOnly: true,
+            orderRole: 'TP1_PARTIAL',
+          });
+        }
+        setAccountState(nextAcc);
+        stateRef.current.accountState = nextAcc;
+      }
+
       if (res.closedTrade) {
         nextAcc = updateRiskAccountOnTradeClose(
           s.accountState,
@@ -1145,6 +1895,19 @@ export default function App() {
         stateRef.current.accountState = nextAcc;
         setLiveTrades((prev) => [res.closedTrade!, ...prev]);
         setEquityHistory((prev) => [...prev, res.equityAfter]);
+        if (closedSubmittedPosIdRef.current !== res.closedTrade.id && prevPos.remainingBtc > 0) {
+          closedSubmittedPosIdRef.current = res.closedTrade.id;
+          void submitExecutionOrder({
+            clientOrderId: `${res.closedTrade.id}-EXIT`,
+            side: res.closedTrade.side === 'LONG' ? 'SELL' : 'BUY',
+            positionSide: res.closedTrade.side,
+            orderType: 'MARKET',
+            qtyBtc: prevPos.remainingBtc,
+            referencePrice: res.closedTrade.exitPrice,
+            reduceOnly: true,
+            orderRole: 'FINAL_EXIT',
+          });
+        }
       }
 
       syncServerState({
@@ -1153,16 +1916,18 @@ export default function App() {
         newTrade: res.closedTrade ?? undefined,
       });
     },
-    [syncServerState],
+    [submitExecutionOrder, syncServerState],
   );
 
+  const activeTfMeta = getTimeframeMeta(config.tradingTimeframe);
   const isUsingLiveStream =
     scenario === 'auto_live' && dataSource !== 'quant_engine_sim';
   const currentPrice =
     isUsingLiveStream && livePrice !== null
       ? livePrice
       : candles[candles.length - 1]?.close ?? 92400;
-  const open24h = candles[Math.max(0, candles.length - 96)]?.open ?? currentPrice;
+  const open24h =
+    candles[Math.max(0, candles.length - activeTfMeta.barsPer24h)]?.open ?? currentPrice;
   const change24hPct =
     isUsingLiveStream && liveChange24hPct !== null
       ? liveChange24hPct
@@ -1179,10 +1944,12 @@ export default function App() {
         lastTickAt ?? undefined,
         isUsingLiveStream ? computeCurrentSpreadBps(bestBid, bestAsk) : 1.5,
         isUsingLiveStream ? aggTradeCvdDelta : null,
+        config.tradingTimeframe,
       ),
     [
       candles,
       config.marketVenue,
+      config.tradingTimeframe,
       fundingRate,
       scenario,
       isUsingLiveStream,
@@ -1198,9 +1965,8 @@ export default function App() {
   const handleRequestGeminiAdvisory = useCallback(async () => {
     setGeminiLoading(true);
     try {
-      const res = await fetch('/api/ai/analyze', {
+      const res = await operatorFetch('/api/ai/analyze', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           price: currentPrice,
           venue: config.marketVenue,
@@ -1228,7 +1994,7 @@ export default function App() {
     } finally {
       setGeminiLoading(false);
     }
-  }, [currentPrice, config.marketVenue, currentCycle, indicators]);
+  }, [currentPrice, config.marketVenue, currentCycle, indicators, operatorFetch]);
 
   const liveStats = useMemo(
     () =>
@@ -1244,22 +2010,32 @@ export default function App() {
   const syncPayload = useMemo(
     () => ({
       candles,
+      indicators,
       cycle: currentCycle,
       activeStage,
       selectedAgentId,
       simSpeed,
       hasActivePosition: activePosition !== null,
       positionSide: activePosition?.side ?? null,
+      pendingAutoOrder,
       drawerOpen,
+      tradingTimeframe: config.tradingTimeframe,
+      autoExecute: config.autoExecute,
+      autoTradeProfile: config.autoTradeProfile,
     }),
     [
       candles,
+      indicators,
       currentCycle,
       activeStage,
       selectedAgentId,
       simSpeed,
       activePosition,
+      pendingAutoOrder,
       drawerOpen,
+      config.tradingTimeframe,
+      config.autoExecute,
+      config.autoTradeProfile,
     ],
   );
 
@@ -1276,7 +2052,7 @@ export default function App() {
   return (
     <AppErrorBoundary>
       <div
-        className="min-h-screen w-full bg-[#080C14] text-slate-100 flex flex-col"
+        className="min-h-[100dvh] w-full bg-[#080C14] text-slate-100 flex flex-col"
         data-bot-state={botRunning ? 'running' : 'paused'}
       >
         <TopBar
@@ -1286,10 +2062,10 @@ export default function App() {
           onToggleBot={() => setBotRunning((v) => !v)}
         />
 
-        {/* Compact Mobile Navigation Row (only shown on < md viewports) */}
+        {/* Compact Mobile Navigation Row (only shown on < md viewports, exact h-11 = 44px + h-14 = 56px = 6.25rem) */}
         <nav
           aria-label="Điều hướng di động"
-          className="flex md:hidden items-center gap-1 px-3 py-2 bg-[#0A0F1A] border-b border-white/10 overflow-x-auto"
+          className="flex md:hidden items-center gap-1 h-11 px-3 bg-[#0A0F1A] border-b border-white/10 overflow-x-auto shrink-0"
         >
           {(
             [
@@ -1316,15 +2092,16 @@ export default function App() {
 
         <main className="flex-1 relative">
           {activeTab === 'war_room_3d' && (
-            <div className="relative w-full h-[calc(100vh-3.5rem)] overflow-hidden">
+            <div className="relative w-full h-[calc(100dvh-6.25rem)] md:h-[calc(100dvh-3.5rem)] min-h-[420px] overflow-hidden">
               <WarRoom3DCanvas
                 syncPayload={syncPayload}
                 cameraRequest={cameraRequest}
                 onSelectAgent={handleSelectAgent}
               />
 
-              {/* Top-Left Compact Telemetry Overlay */}
-              <div className="fixed top-28 md:top-16 left-3 md:left-4 z-20 bg-[#0C121E]/95 border border-white/12 rounded-xl px-3 md:px-4 py-2 md:py-3 max-w-[calc(100vw-11rem)] md:max-w-[calc(100vw-2rem)] shadow-xl pointer-events-auto">
+              {/* Responsive Top Bar Overlay: Telemetry HUD + Council Drawer Toggle (never overlaps on mobile) */}
+              <div className="fixed top-[6.6rem] md:top-16 inset-x-2.5 sm:inset-x-3 md:inset-x-4 z-30 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-1.5 sm:gap-2 pointer-events-none">
+              <div className="bg-[#0C121E]/95 border border-white/12 rounded-xl px-2.5 md:px-4 py-2 md:py-3 max-w-full sm:max-w-[calc(100%-16rem)] shadow-xl pointer-events-auto self-start">
                 <div className="flex flex-wrap items-center gap-2 mb-1.5 text-[10px] font-mono">
                   <span
                     data-testid="data-integrity-badge"
@@ -1339,16 +2116,108 @@ export default function App() {
                     {standardizedDataStatus}
                   </span>
                   <span className="px-1.5 py-0.5 rounded border border-white/15 text-slate-300">
-                    {config.marketVenue === 'BINANCE_FUTURES' ? 'USDⓈ-M Futures' : 'Binance Spot'}
+                    {`${
+                      selectedExchangeId === 'bybit'
+                        ? 'Bybit'
+                        : selectedExchangeId === 'okx'
+                          ? 'OKX'
+                          : selectedExchangeId === 'bitget'
+                            ? 'Bitget'
+                            : selectedExchangeId === 'coinbase'
+                              ? 'Coinbase'
+                              : selectedExchangeId === 'kraken'
+                                ? 'Kraken'
+                                : 'Binance'
+                    } ${config.marketVenue === 'BINANCE_FUTURES' ? 'Futures' : 'Spot'}`}
                   </span>
-                  <span className="px-1.5 py-0.5 rounded border border-white/15 text-sky-300">
-                    {config.executionMode}
+                  <span
+                    data-testid="hud-timeframe-badge"
+                    className="px-1.5 py-0.5 rounded border border-amber-400/40 bg-amber-500/10 text-amber-300 font-semibold"
+                  >
+                    {activeTfMeta.shortLabel} · {activeTfMeta.groupLabel}
+                  </span>
+                  <span
+                    data-testid="hud-auto-badge"
+                    className={`px-1.5 py-0.5 rounded border font-semibold ${
+                      config.autoExecute
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                        : 'border-white/15 text-slate-400'
+                    }`}
+                  >
+                    AUTO: {config.autoExecute ? 'BẬT' : 'TẮT'}
+                  </span>
+                  <span
+                    data-testid="hud-execution-mode-badge"
+                    className={`px-1.5 py-0.5 rounded border font-semibold ${
+                      config.executionMode === 'LIVE' && !credentials?.liveTradingAllowedByEnv
+                        ? 'border-rose-500/40 text-rose-300 bg-rose-500/10'
+                        : config.executionMode === 'PAPER'
+                          ? 'border-emerald-500/40 text-emerald-300 bg-emerald-500/10'
+                          : 'border-white/15 text-sky-300'
+                    }`}
+                  >
+                    {config.executionMode === 'LIVE' && !credentials?.liveTradingAllowedByEnv
+                      ? 'LIVE_LOCKED'
+                      : config.executionMode}
                   </span>
                   {accountState.emergencyStopActive && (
                     <span className="px-1.5 py-0.5 rounded border border-rose-500/60 bg-rose-500/20 text-rose-300 font-semibold">
                       KILL SWITCH
                     </span>
                   )}
+
+                  {/* Quick Live vs Real-Market Paper Switcher + Top Exchange Feed Selector */}
+                  <div className="ml-auto flex items-center gap-1.5">
+                    <div
+                      role="group"
+                      aria-label="Chuyển nhanh chế độ Mô phỏng Giá Thật và Giao dịch Thật"
+                      className="flex items-center gap-0.5 bg-[#070B12] p-0.5 rounded border border-white/12"
+                    >
+                      {(
+                        [
+                          ['PAPER', 'Paper Thật'],
+                          ['SIMULATION', 'Mô phỏng'],
+                          ['LIVE', 'LIVE'],
+                        ] as Array<[ExecutionMode, string]>
+                      ).map(([mId, mLabel]) => {
+                        const isAct = config.executionMode === mId;
+                        return (
+                          <button
+                            key={mId}
+                            type="button"
+                            data-testid={`hud-mode-${mId}`}
+                            onClick={() => handleSelectExecutionMode(mId)}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                              isAct
+                                ? mId === 'LIVE'
+                                  ? 'bg-rose-500 text-white'
+                                  : mId === 'PAPER'
+                                    ? 'bg-emerald-500 text-slate-950'
+                                    : 'bg-amber-500 text-slate-950'
+                                : 'text-slate-400 hover:text-slate-100'
+                            }`}
+                          >
+                            {mLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <select
+                      aria-label="Chọn sàn cung cấp giá thị trường thật"
+                      data-testid="hud-exchange-select"
+                      value={selectedExchangeId}
+                      onChange={(e) => handleSelectExchangeFeed(e.target.value as ExchangeId)}
+                      className="bg-[#070B12] border border-white/12 text-amber-300 text-[10px] font-mono font-semibold rounded px-1.5 py-0.5 focus:outline-none focus:border-amber-400 cursor-pointer"
+                    >
+                      <option value="binance">Binance</option>
+                      <option value="bybit">Bybit</option>
+                      <option value="okx">OKX</option>
+                      <option value="bitget">Bitget</option>
+                      <option value="coinbase">Coinbase</option>
+                      <option value="kraken">Kraken</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-baseline gap-x-5 gap-y-2">
@@ -1438,16 +2307,23 @@ export default function App() {
 
               <PipelineDrawer
                 open={drawerOpen}
+                inlineTrigger
                 onToggleOpen={() => setDrawerOpen((v) => !v)}
                 candles={candles}
+                indicators={indicators}
                 cycle={currentCycle}
                 activeStage={activeStage}
                 selectedAgentId={selectedAgentId}
                 onSelectAgent={handleSelectAgent}
                 activePosition={activePosition}
+                pendingAutoOrder={pendingAutoOrder}
                 currentPrice={currentPrice}
                 bestBid={bestBid}
                 bestAsk={bestAsk}
+                equity={equity}
+                accountState={accountState}
+                scenario={scenario}
+                slippageRate={config.executionMode === 'SIMULATION' ? 0 : DEFAULT_SLIPPAGE_RATE}
                 orderbookBids={orderbookBids}
                 orderbookAsks={orderbookAsks}
                 orderbookImbalance={indicators.orderbookImbalance}
@@ -1460,15 +2336,25 @@ export default function App() {
                 emergencyStopActive={accountState.emergencyStopActive}
                 dataQuality={dataQualityStatus}
                 manualRejectionReason={manualRejectionReason}
+                liveTradingAllowedByEnv={Boolean(credentials?.liveTradingAllowedByEnv)}
+                canUseFutures={
+                  selectedExchangeId === 'binance' ||
+                  selectedExchangeId === 'bybit' ||
+                  selectedExchangeId === 'okx'
+                }
+                onSwitchToFutures={handleSwitchToFutures}
+                onSelectExecutionMode={handleSelectExecutionMode}
                 onDismissRejection={() => setManualRejectionReason(null)}
                 onToggleEmergencyStop={handleToggleEmergencyStop}
                 onOpenOrder={handleOpenManualOrder}
                 onCancelOrder={handleCancelOrder}
+                onCancelPendingAutoOrder={handleCancelPendingAutoOrder}
                 onClosePosition={handleClosePosition}
                 geminiAdvisory={geminiAdvisory}
                 geminiLoading={geminiLoading}
                 onRequestGeminiAdvisory={handleRequestGeminiAdvisory}
               />
+              </div>
 
               <BottomDock
                 collapsed={dockCollapsed}
@@ -1479,6 +2365,10 @@ export default function App() {
                 onChangeSpeed={setSimSpeed}
                 scenario={scenario}
                 onChangeScenario={handleChangeScenario}
+                timeframe={config.tradingTimeframe ?? '15m'}
+                onChangeTimeframe={handleChangeTimeframe}
+                autoExecute={Boolean(config.autoExecute)}
+                onToggleAutoExecute={handleToggleAutoExecute}
                 onTriggerScan={handleTriggerScan}
               />
             </div>
@@ -1491,6 +2381,10 @@ export default function App() {
               cycleHistory={cycleHistory}
               riskEvents={riskEvents}
               healthTelemetry={feedHealth}
+              timeframe={config.tradingTimeframe}
+              activePosition={activePosition}
+              pendingAutoOrder={pendingAutoOrder}
+              config={config}
               onTriggerScan={handleTriggerScan}
             />
           )}
@@ -1499,7 +2393,11 @@ export default function App() {
             <BacktestJournalView
               config={config}
               liveTrades={liveTrades}
-              initialBacktest={initialBacktest}
+              equityHistory={equityHistory}
+              currentEquity={Number(
+                (equity + (activePosition ? activePosition.unrealizedPnl : 0)).toFixed(2),
+              )}
+              activePosition={activePosition}
             />
           )}
 
@@ -1509,14 +2407,92 @@ export default function App() {
               onUpdateConfig={handleUpdateConfig}
               accountState={accountState}
               credentials={credentials}
+              exchangeConnectors={exchangeConnectors}
+              consensusMedianPrice={consensusMedianPrice}
+              maxDispersionBps={maxDispersionBps}
+              exchangesProbedAt={exchangesProbedAt}
+              loadingExchanges={loadingExchanges}
+              verifyingExchangeId={verifyingExchangeId}
+              lastExchangeVerification={lastExchangeVerification}
+              onSelectExecutionMode={handleSelectExecutionMode}
+              onSelectExchangeFeed={handleSelectExchangeFeed}
+              onRefreshAllExchanges={handleRefreshAllExchanges}
+              onVerifyExchange={handleVerifyExchange}
               healthDependencies={healthDependencies}
               reconciliation={reconciliation}
+              schemaVersion={schemaVersion}
               systemLogs={systemLogs}
               onToggleEmergencyStop={handleToggleEmergencyStop}
               onResetSession={handleResetSession}
             />
           )}
         </main>
+
+        <TradingModeModal
+          open={liveModalOpen}
+          onClose={() => setLiveModalOpen(false)}
+          activeExchangeId={selectedExchangeId}
+          connector={exchangeConnectors.find((c) => c.exchangeId === selectedExchangeId) ?? null}
+          liveTradingAllowedByEnv={Boolean(credentials?.liveTradingAllowedByEnv)}
+          emergencyStopActive={accountState.emergencyStopActive}
+          onConfirmLive={() => applyExecutionModeImmediate('LIVE')}
+          onSwitchToPaper={() => applyExecutionModeImmediate('PAPER')}
+          onOpenExchangeConfig={() => setActiveTab('strategy_config')}
+        />
+
+        {liquidityToast && (
+          <div
+            role="alert"
+            aria-live="assertive"
+            data-testid="liquidity-dispersion-toast"
+            className="fixed bottom-44 sm:bottom-24 left-3 right-3 sm:left-4 sm:right-auto sm:w-[376px] z-50 bg-[#0F172A]/95 backdrop-blur-md border border-rose-500/60 rounded-xl p-3.5 shadow-2xl flex items-start gap-3"
+          >
+            <div className="p-2 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-400 shrink-0 mt-0.5">
+              <AlertTriangle className="w-4 h-4" aria-hidden="true" />
+            </div>
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-rose-200">
+                  Cảnh báo Mất Thanh khoản
+                </span>
+                <span
+                  data-testid="liquidity-dispersion-toast-bps"
+                  className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-300 tabular-nums whitespace-nowrap"
+                >
+                  {liquidityToast.dispersionBps.toFixed(2)} bps &gt; {DISPERSION_ALERT_THRESHOLD_BPS} bps
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-300 leading-relaxed">
+                Độ lệch giá BTC liên sàn đạt{' '}
+                <span className="font-mono font-semibold text-rose-300">
+                  {liquidityToast.dispersionBps.toFixed(2)} bps
+                </span>{' '}
+                (vượt ngưỡng {DISPERSION_ALERT_THRESHOLD_BPS} bps), báo hiệu thị trường đang mất thanh khoản và rủi ro trượt giá cao.
+              </p>
+              {activeTab !== 'strategy_config' && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('strategy_config')}
+                  className="mt-1 inline-flex items-center text-[11px] font-medium text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer"
+                >
+                  Kiểm tra độ lệch các sàn →
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              data-testid="liquidity-toast-close"
+              aria-label="Đóng cảnh báo mất thanh khoản"
+              onClick={() => {
+                dismissedDispersionProbeRef.current = exchangesProbedAt ?? maxDispersionBps;
+                setLiquidityToast(null);
+              }}
+              className="p-1.5 -m-1 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-white/10 transition-colors cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+        )}
       </div>
     </AppErrorBoundary>
   );

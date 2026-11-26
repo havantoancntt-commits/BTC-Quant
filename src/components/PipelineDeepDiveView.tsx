@@ -1,10 +1,15 @@
 import { ArrowRight, CheckCircle2, ShieldAlert } from 'lucide-react';
+import { getTimeframeMeta } from '../engine/indicators';
 import type {
   AgentId,
   FeedHealthTelemetry,
+  PendingAutoOrder,
   PipelineCycle,
+  Position,
   RiskEventRecord,
+  StrategyConfig,
   TechnicalIndicators,
+  TimeframeKey,
 } from '../engine/types';
 
 interface PipelineDeepDiveViewProps {
@@ -13,6 +18,10 @@ interface PipelineDeepDiveViewProps {
   cycleHistory: PipelineCycle[];
   riskEvents: RiskEventRecord[];
   healthTelemetry: FeedHealthTelemetry | null;
+  timeframe?: TimeframeKey;
+  activePosition?: Position | null;
+  pendingAutoOrder?: PendingAutoOrder | null;
+  config?: StrategyConfig;
   onTriggerScan: () => void;
 }
 
@@ -20,6 +29,8 @@ const AGENT_VI_NAMES: Record<AgentId | 'PROPOSED_TRADE', string> = {
   macro_scout: 'Trinh sát Vĩ mô',
   quant_analyst: 'Chuyên gia Định lượng',
   orderflow_radar: 'Radar Sổ lệnh',
+  liquidity_hunter: 'Thợ săn Thanh khoản',
+  regime_sentinel: 'Giám sát Chế độ',
   strategy_architect: 'Kiến trúc Chiến lược',
   risk_guardian: 'Giám đốc Rủi ro',
   execution_commander: 'Chỉ huy Khớp lệnh',
@@ -50,24 +61,38 @@ const ARCHITECTURE_STEPS = [
   },
   {
     code: '04. Bước D',
-    agentKey: 'strategy_architect' as const,
-    title: 'Kiến trúc Chiến lược & Thiết kế Playbook R:R',
+    agentKey: 'liquidity_hunter' as const,
+    title: 'Thợ săn Thanh khoản SMC & Fair Value Gap',
     detail:
-      'Chọn Playbook phù hợp chế độ thị trường (Trend / Breakout / Sweep Reversal), kiểm tra khoảng thoáng Pivot S/R và định vị Entry/SL/TP.',
+      'Phát hiện Fair Value Gap (FVG 3 nến), Stop-Hunt Sweep + Reclaim, tỷ lệ râu từ chối và vùng cung/cầu pivot để tránh bẫy thanh khoản.',
   },
   {
     code: '05. Bước E',
-    agentKey: 'risk_guardian' as const,
-    title: 'Phản biện Chéo & Trọng tài Rủi ro Định chế',
+    agentKey: 'regime_sentinel' as const,
+    title: 'Giám sát Hiệu suất Xu hướng & Độ giãn Thống kê',
     detail:
-      'Áp dụng cho cả lệnh Auto và Manual: kiểm tra lỗ ngày/tuần, max drawdown, chuỗi thua, spread, ký quỹ khả dụng, giá thanh lý và R:R ròng.',
+      'Đo Kaufman Efficiency Ratio (ER), phân vị nén Bollinger 40 nến và Z-Score20 để chặn nhiễu whipsaw và chặn hành vi đuổi giá quá giãn.',
   },
   {
     code: '06. Bước F',
-    agentKey: 'execution_commander' as const,
-    title: 'Thực thi Phân tầng & Dời Stop Hòa vốn',
+    agentKey: 'strategy_architect' as const,
+    title: 'Kiến trúc Chiến lược & Thiết kế Playbook R:R',
     detail:
-      'Hỗ trợ Market/Limit trên Simulation / Paper / Binance Testnet (Live bị khóa mặc định). Khi chạm TP1 chốt 50% và kéo SL về hòa vốn.',
+      'Chọn Playbook tối ưu (Sweep+FVG / Squeeze Release / Pullback-to-Value / Trend), kiểm tra khoảng thoáng Pivot S/R và định vị Entry/SL/TP.',
+  },
+  {
+    code: '07. Bước G',
+    agentKey: 'risk_guardian' as const,
+    title: 'Phản biện Chéo & Định cỡ Khối lượng / Đòn bẩy Động',
+    detail:
+      'Áp dụng cho cả Auto & Manual: điều chỉnh rủi ro theo Volatility Targeting (ATR), Drawdown/Loss Throttle, ER Conviction, cấp đòn bẩy động an toàn theo khoảng SL và R:R ròng.',
+  },
+  {
+    code: '08. Bước H',
+    agentKey: 'execution_commander' as const,
+    title: 'Thực thi Phân tầng A–Z & Reduce-Only SL/TP',
+    detail:
+      'Khớp Market/Limit đồng bộ SQLite (Simulation / Paper / Testnet). Chạm TP1 tự động phát lệnh Reduce-Only chốt 50%, dời SL hòa vốn (BE) và kích hoạt Trailing ATR tới TP2.',
   },
 ];
 
@@ -77,20 +102,86 @@ export function PipelineDeepDiveView({
   cycleHistory,
   riskEvents,
   healthTelemetry,
+  timeframe,
+  activePosition,
+  pendingAutoOrder = null,
+  config,
   onTriggerScan,
 }: PipelineDeepDiveViewProps) {
+  const tfMeta = getTimeframeMeta(timeframe);
+  const steps = ARCHITECTURE_STEPS.map((step) =>
+    step.agentKey === 'macro_scout'
+      ? {
+          ...step,
+          detail: `Quét tối đa 200 nến ${tfMeta.shortLabel} (${tfMeta.groupLabel}) cùng klines thực đã đóng từ sàn (M5, H1, H4, D1), OBV slope, AggTrade CVD, Funding Futures (khi chọn Futures) và EMA200.`,
+        }
+      : step,
+  );
+
+  const risk = cycle?.risk;
+  const azStages = [
+    {
+      step: 'A',
+      label: 'Quét & Phản biện',
+      state: cycle ? (indicators.dataValid ? 'HOÀN TẤT' : 'LỖI DỮ LIỆU') : 'ĐANG CHỜ',
+      active: Boolean(cycle && indicators.dataValid),
+    },
+    {
+      step: 'B',
+      label: 'Định cỡ & Đòn bẩy',
+      state: risk
+        ? `${risk.effectiveRiskPct}% · ${risk.assignedLeverage}x`
+        : '--',
+      active: Boolean(risk),
+    },
+    {
+      step: 'C',
+      label: 'Khớp Lệnh & Sổ cái',
+      state: activePosition
+        ? `${activePosition.side} ${activePosition.sizeBtc} BTC`
+        : pendingAutoOrder
+          ? `CHỜ LMT $${pendingAutoOrder.limitPrice.toLocaleString('en-US', { maximumFractionDigits: 0 })}`
+          : 'CHỜ TÍN HIỆU',
+      active: Boolean(activePosition || pendingAutoOrder),
+    },
+    {
+      step: 'D',
+      label: 'Bảo vệ SL / TP',
+      state: activePosition
+        ? `SL $${activePosition.stopLoss.toLocaleString('en-US', { maximumFractionDigits: 0 })}`
+        : 'SẴN SÀNG',
+      active: Boolean(activePosition),
+    },
+    {
+      step: 'E',
+      label: 'TP1 50% & Dời BE',
+      state: activePosition?.tp1Hit ? 'ĐÃ CHỐT TP1' : activePosition ? 'ĐANG THEO DÕI' : '--',
+      active: Boolean(activePosition?.tp1Hit),
+    },
+    {
+      step: 'F',
+      label: 'Trailing & Tất toán',
+      state: activePosition?.tp1Hit
+        ? 'TRAILING ATR BẬT'
+        : cycleHistory.some((c) => c.actionTaken === 'OPEN_LONG' || c.actionTaken === 'OPEN_SHORT')
+          ? 'TỰ ĐỘNG'
+          : 'CHỜ',
+      active: Boolean(activePosition?.tp1Hit),
+    },
+  ];
+
   return (
     <div className="max-w-6xl mx-auto px-6 py-8 space-y-10">
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-white/10 pb-6">
         <div>
           <p className="text-xs font-medium text-amber-400 mb-1">
-            Kiến trúc Đa Tác tử Phản biện Định lượng V2
+            Kiến trúc 8 Tác tử Phản biện Định lượng Chuyên sâu · Khung {tfMeta.shortLabel} ({tfMeta.groupLabel})
           </p>
           <h1 className="font-display text-2xl md:text-3xl font-bold text-slate-50">
-            Quy trình Giao dịch Bitcoin từ A đến Z
+            Quy trình Giao dịch Tự động Bitcoin từ A đến Z
           </h1>
           <p className="text-sm text-slate-400 mt-2 max-w-2xl">
-            Mỗi đề xuất (tự động hoặc thủ công) đều phải vượt qua 6 lớp kiểm duyệt, vòng phản biện đối kháng và cổng chặn Risk Guardian trước khi ghi nhận lệnh.
+            Mỗi đề xuất đều đi qua 8 lớp phản biện, tự động định cỡ khối lượng &amp; đòn bẩy theo biến động thực tế, bảo vệ SL/TP, chốt 50% TP1 + hòa vốn và đồng bộ SQLite.
           </p>
         </div>
         <button
@@ -100,6 +191,83 @@ export function PipelineDeepDiveView({
         >
           Chạy Chu kỳ Phân tích Mới
         </button>
+      </div>
+
+      {/* Real-Time A-Z Execution Lifecycle + Smart Sizing & Dynamic Leverage Matrix */}
+      <div className="space-y-4">
+        <div
+          data-testid="az-lifecycle-tracker"
+          className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5"
+        >
+          {azStages.map((item) => (
+            <div
+              key={item.step}
+              className={`px-3.5 py-2.5 rounded-xl border ${
+                item.active
+                  ? 'bg-emerald-500/10 border-emerald-400/40'
+                  : 'bg-[#0C121E] border-white/10'
+              }`}
+            >
+              <span className="text-[11px] font-mono text-amber-400 block">
+                Bước {item.step} · {item.label}
+              </span>
+              <span
+                className={`text-xs font-mono font-semibold mt-1 block tabular-nums ${
+                  item.active ? 'text-emerald-300' : 'text-slate-300'
+                }`}
+              >
+                {item.state}
+              </span>
+            </div>
+          ))}
+        </div>
+
+        {risk && (
+          <div
+            data-testid="az-smart-sizing-card"
+            className="bg-[#0C121E] border border-white/10 rounded-xl p-4 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-100">
+                Động cơ Định cỡ Khối lượng &amp; Đòn bẩy Động ({config?.sizingMethod ?? 'ADAPTIVE_QUANT'})
+              </span>
+              <span className="text-xs font-mono tabular-nums text-amber-300">
+                Cỡ rủi ro: {risk.effectiveRiskPct}% · Đòn bẩy cấp: {risk.assignedLeverage}x (Thực tế{' '}
+                {risk.effectiveLeverage}x / Trần{' '}
+                {config?.marketVenue === 'BINANCE_SPOT' ? 1 : (config?.maxLeverage ?? 3)}x)
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs font-mono tabular-nums">
+              <div>
+                <span className="font-sans text-[11px] text-slate-500 block">Khối lượng / Ký quỹ</span>
+                <span className="text-slate-100 font-semibold">
+                  {risk.positionSizeBtc} BTC · ${risk.marginRequiredUsd.toLocaleString('en-US', { maximumFractionDigits: 0 })}
+                </span>
+              </div>
+              <div>
+                <span className="font-sans text-[11px] text-slate-500 block">Biến động (Vol Scale)</span>
+                <span className="text-sky-300 font-semibold">×{risk.volatilityScale.toFixed(2)}</span>
+              </div>
+              <div>
+                <span className="font-sans text-[11px] text-slate-500 block">Phanh Drawdown / Chuỗi</span>
+                <span className={risk.drawdownThrottle < 1 ? 'text-amber-300 font-semibold' : 'text-emerald-400 font-semibold'}>
+                  ×{risk.drawdownThrottle.toFixed(2)}
+                </span>
+              </div>
+              <div>
+                <span className="font-sans text-[11px] text-slate-500 block">Xung lực &amp; ER Scale</span>
+                <span className="text-cyan-300 font-semibold">×{risk.convictionScale.toFixed(2)}</span>
+              </div>
+              <div>
+                <span className="font-sans text-[11px] text-slate-500 block">Đệm Thanh lý</span>
+                <span className="text-slate-200 font-semibold">
+                  {risk.liquidationBufferPct !== null ? `+${risk.liquidationBufferPct.toFixed(1)}%` : 'Spot 1x'}
+                </span>
+              </div>
+            </div>
+            <p className="text-xs font-mono text-slate-400">{risk.sizingRationale}</p>
+          </div>
+        )}
       </div>
 
       {/* Live Quant Telemetry Matrix */}
@@ -194,9 +362,9 @@ export function PipelineDeepDiveView({
             </span>
           </div>
           <div>
-            <span className="text-slate-500 font-sans block">BB Width / VWAP24</span>
+            <span className="text-slate-500 font-sans block">BB Width (Pct) / VWAP24</span>
             <span className="text-slate-200">
-              {(indicators.bbBandwidth * 100).toFixed(2)}% · $
+              {(indicators.bbBandwidth * 100).toFixed(2)}% ({indicators.bbPercentile}%) · $
               {indicators.vwap24.toLocaleString('en-US', { maximumFractionDigits: 0 })}
             </span>
           </div>
@@ -217,10 +385,56 @@ export function PipelineDeepDiveView({
             </span>
           </div>
           <div>
-            <span className="text-slate-500 font-sans block">Phân loại Dữ liệu</span>
-            <span className="text-sky-300">{indicators.dataStatus}</span>
+            <span className="text-slate-500 font-sans block">ER / Z-Score20 / FVG</span>
+            <span className="text-cyan-300">
+              {indicators.kaufmanEr.toFixed(2)} · {indicators.priceZScore20 >= 0 ? '+' : ''}
+              {indicators.priceZScore20.toFixed(2)}σ · {indicators.fvgSignal}
+            </span>
           </div>
         </div>
+
+        {/* V3 Per-Stream Freshness & Validation Telemetry */}
+        {healthTelemetry?.streams && (
+          <div
+            data-testid="per-stream-freshness-matrix"
+            className="pt-3 border-t border-white/8 space-y-2"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-200">
+                Độ tươi Dữ liệu theo từng Stream (Market Feed Freshness)
+              </span>
+              <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                Crossed Books Rejected: {healthTelemetry.crossesRejected ?? 0} · Reconnects: {healthTelemetry.reconnectCount}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 text-[11px] font-mono tabular-nums">
+              {Object.entries(healthTelemetry.streams).map(([streamKey, entry]) => (
+                <div
+                  key={streamKey}
+                  className="px-2.5 py-1.5 rounded-lg bg-[#0C121E] border border-white/8"
+                >
+                  <span className="text-slate-400 block capitalize">{streamKey}</span>
+                  <span
+                    className={`font-semibold block ${
+                      entry.status === 'LIVE'
+                        ? 'text-emerald-400'
+                        : entry.status === 'STALE' || entry.status === 'DEGRADED'
+                          ? 'text-rose-400'
+                          : entry.status === 'SIMULATED'
+                            ? 'text-amber-300'
+                            : 'text-slate-500'
+                    }`}
+                  >
+                    {entry.status}
+                  </span>
+                  <span className="text-[10px] text-slate-500 block">
+                    {entry.ageMs !== null ? `${Math.round(entry.ageMs / 1000)}s` : '--'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {cycle?.risk.confidenceDisclaimer && (
           <p className="text-[11px] text-slate-400 italic pt-1">
@@ -228,6 +442,201 @@ export function PipelineDeepDiveView({
           </p>
         )}
       </div>
+
+      {/* Council Intelligence & Self-Reflexion Summary */}
+      {cycle?.councilIntelligence && (
+        <section
+          aria-label="Hồ sơ Trí tuệ Hội đồng và Tự hiệu chỉnh"
+          data-testid="council-intelligence-card"
+          className="bg-[#0C121E] border border-white/10 rounded-xl p-5 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-base font-semibold text-slate-100">
+                Hồ sơ Trí tuệ Hội đồng &amp; Tự hiệu chỉnh (Self-Reflexion)
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                {cycle.councilIntelligence.reflexionNote}
+              </p>
+            </div>
+            <span
+              className={`font-mono text-xs font-bold px-2.5 py-1 rounded-md border ${
+                cycle.councilIntelligence.setupGrade === 'S+'
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40'
+                  : cycle.councilIntelligence.setupGrade === 'A'
+                    ? 'bg-sky-500/15 text-sky-300 border-sky-400/40'
+                    : cycle.councilIntelligence.setupGrade === 'B'
+                      ? 'bg-amber-500/15 text-amber-300 border-amber-400/40'
+                      : 'bg-rose-500/15 text-rose-300 border-rose-400/35'
+              }`}
+            >
+              Hạng Kèo {cycle.councilIntelligence.setupGrade}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 pt-2 border-t border-white/8 text-xs font-mono tabular-nums">
+            <div>
+              <span className="font-sans text-[11px] text-slate-500 block">
+                Quorum Chuyên gia
+              </span>
+              <span className="text-slate-100 font-semibold">
+                {cycle.councilIntelligence.alignedCount}/5 đồng thuận
+              </span>
+              <span className="text-[11px] text-slate-400 block">
+                {cycle.councilIntelligence.dissentingCount} phản đối
+              </span>
+            </div>
+            <div>
+              <span className="font-sans text-[11px] text-slate-500 block">
+                Trọng số Thích nghi
+              </span>
+              <span className="font-sans text-sky-300 font-semibold">
+                {cycle.councilIntelligence.regimeWeightProfile}
+              </span>
+            </div>
+            <div>
+              <span className="font-sans text-[11px] text-slate-500 block">
+                Vùng Giá Vào Tối ưu
+              </span>
+              <span className="text-slate-100 font-semibold block">
+                {cycle.councilIntelligence.optimalEntryZone
+                  ? `$${cycle.councilIntelligence.optimalEntryZone[0].toLocaleString('en-US')}–$${cycle.councilIntelligence.optimalEntryZone[1].toLocaleString('en-US')}`
+                  : 'Chờ xác nhận'}
+              </span>
+              <span
+                className={`font-sans text-[11px] ${
+                  cycle.councilIntelligence.entryZoneStatus === 'DISCOUNT_VALUE'
+                    ? 'text-emerald-400'
+                    : cycle.councilIntelligence.entryZoneStatus === 'EXTENDED_CHASE'
+                      ? 'text-rose-400'
+                      : 'text-amber-300'
+                }`}
+              >
+                {cycle.councilIntelligence.entryZoneStatus}
+              </span>
+            </div>
+            <div>
+              <span className="font-sans text-[11px] text-slate-500 block">
+                Phân kỳ RSI14
+              </span>
+              <span
+                className={
+                  cycle.councilIntelligence.rsiDivergence === 'BULL_DIV'
+                    ? 'text-emerald-400 font-semibold'
+                    : cycle.councilIntelligence.rsiDivergence === 'BEAR_DIV'
+                      ? 'text-rose-400 font-semibold'
+                      : 'text-slate-300 font-semibold'
+                }
+              >
+                {cycle.councilIntelligence.rsiDivergence}
+              </span>
+            </div>
+            <div>
+              <span className="font-sans text-[11px] text-slate-500 block">
+                Bùng nổ ATR(5/20)
+              </span>
+              <span className="text-cyan-300 font-semibold">
+                ×{cycle.councilIntelligence.atrExpansionRatio.toFixed(2)}
+              </span>
+            </div>
+          </div>
+
+          {cycle.councilIntelligence.voteSplitPct && (
+            <div
+              data-testid="deepdive-council-telemetry"
+              className="pt-3 border-t border-white/8 grid grid-cols-1 md:grid-cols-12 gap-4 items-center text-xs"
+            >
+              <div className="md:col-span-6 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 font-mono tabular-nums text-[11px]">
+                  <span className="font-sans text-slate-400">
+                    Bỏ phiếu theo Trọng số · Đoàn kết{' '}
+                    <strong className="font-mono text-slate-100">
+                      {cycle.councilIntelligence.cohesionScore ?? 0}/100
+                    </strong>
+                  </span>
+                  <span>
+                    <span className="text-emerald-400">
+                      L {cycle.councilIntelligence.voteSplitPct.long}%
+                    </span>
+                    {' · '}
+                    <span className="text-slate-400">
+                      N {cycle.councilIntelligence.voteSplitPct.neutral}%
+                    </span>
+                    {' · '}
+                    <span className="text-rose-400">
+                      S {cycle.councilIntelligence.voteSplitPct.short}%
+                    </span>
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-sm overflow-hidden bg-slate-800/90 flex">
+                  {cycle.councilIntelligence.voteSplitPct.long > 0 && (
+                    <div
+                      style={{ width: `${cycle.councilIntelligence.voteSplitPct.long}%` }}
+                      className="h-full bg-emerald-400"
+                    />
+                  )}
+                  {cycle.councilIntelligence.voteSplitPct.neutral > 0 && (
+                    <div
+                      style={{ width: `${cycle.councilIntelligence.voteSplitPct.neutral}%` }}
+                      className="h-full bg-slate-600"
+                    />
+                  )}
+                  {cycle.councilIntelligence.voteSplitPct.short > 0 && (
+                    <div
+                      style={{ width: `${cycle.councilIntelligence.voteSplitPct.short}%` }}
+                      className="h-full bg-rose-400"
+                    />
+                  )}
+                </div>
+              </div>
+              <div className="md:col-span-6 flex flex-wrap items-center md:justify-end gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums">
+                {cycle.councilIntelligence.dominantPlaybook && (
+                  <span className="text-slate-300">
+                    <span className="font-sans text-slate-500">Playbook: </span>
+                    <strong className="font-sans text-amber-300">
+                      {cycle.councilIntelligence.dominantPlaybook}
+                    </strong>
+                  </span>
+                )}
+                {cycle.councilIntelligence.synergySignals &&
+                  cycle.councilIntelligence.synergySignals.length > 0 && (
+                    <span className="text-emerald-300 font-sans">
+                      Cộng hưởng: {cycle.councilIntelligence.synergySignals.join(' · ')}
+                    </span>
+                  )}
+              </div>
+            </div>
+          )}
+
+          {cycle.autoEntryPlan && (
+            <div
+              data-testid="deepdive-auto-entry-plan"
+              className="pt-3 border-t border-white/8 flex flex-wrap items-center justify-between gap-3 text-xs"
+            >
+              <div className="space-y-0.5">
+                <span className="font-semibold text-slate-200 block">
+                  Định tuyến Vào lệnh Tự động ({config?.autoEntryMode ?? 'ADAPTIVE_HYBRID'} · Hạng ≥
+                  {cycle.autoEntryPlan.minRequiredGrade})
+                </span>
+                <span className="text-slate-400 block">{cycle.autoEntryPlan.reason}</span>
+              </div>
+              <div className="font-mono tabular-nums text-[11px] text-right shrink-0">
+                <span className="text-emerald-400 font-semibold block">
+                  Checklist {cycle.autoEntryPlan.checklist.filter((c) => c.passed).length}/
+                  {cycle.autoEntryPlan.checklist.length} ĐẠT
+                </span>
+                <span className="text-slate-400">
+                  {pendingAutoOrder
+                    ? `Limit $${pendingAutoOrder.limitPrice.toLocaleString('en-US')} (-${pendingAutoOrder.pullbackDiscountBps.toFixed(0)} bps · TTL ${pendingAutoOrder.barsRemaining}/${pendingAutoOrder.expiresAfterBars})`
+                    : cycle.autoEntryPlan.entryOrderType === 'LIMIT'
+                      ? `Mục tiêu Limit $${cycle.autoEntryPlan.targetEntryPrice.toLocaleString('en-US')}`
+                      : `Trạng thái: ${cycle.autoEntryPlan.status}`}
+                </span>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Multi-Agent Cross-Examination Transcript */}
       {cycle?.debate && (
@@ -306,16 +715,35 @@ export function PipelineDeepDiveView({
 
       {/* 5-Stage Sequential Pipeline */}
       <div className="divide-y divide-white/10 border border-white/10 rounded-xl bg-[#0C121E]">
-        {ARCHITECTURE_STEPS.map((step, idx) => {
+        {steps.map((step, idx) => {
           const sig = cycle?.signals[step.agentKey];
           const isVeto = sig?.direction === 'VETO';
+          const effWeights = cycle?.councilIntelligence?.effectiveWeightsPct;
+          const specialistWeight =
+            effWeights && step.agentKey in effWeights
+              ? effWeights[step.agentKey as keyof typeof effWeights]
+              : null;
+          const confPct = Math.max(0, Math.min(100, sig?.confidence ?? 0));
+          const barClass =
+            sig?.direction === 'LONG'
+              ? 'bg-emerald-400'
+              : sig?.direction === 'SHORT' || isVeto
+                ? 'bg-rose-400'
+                : sig?.direction === 'UNAVAILABLE'
+                  ? 'bg-amber-400'
+                  : 'bg-slate-500';
           return (
             <div
               key={step.agentKey}
               className="p-5 grid grid-cols-1 lg:grid-cols-12 gap-4 items-start"
             >
               <div className="lg:col-span-4">
-                <span className="text-xs font-mono text-amber-400 block">{step.code}</span>
+                <div className="flex items-center gap-2 text-xs font-mono">
+                  <span className="text-amber-400">{step.code}</span>
+                  {specialistWeight !== null && (
+                    <span className="text-slate-400 tabular-nums">· Trọng số {specialistWeight}%</span>
+                  )}
+                </div>
                 <h2 className="font-display text-base font-semibold text-slate-100 mt-0.5">
                   {step.title}
                 </h2>
@@ -353,6 +781,9 @@ export function PipelineDeepDiveView({
                   >
                     {sig?.direction ?? 'NEUTRAL'} · {sig?.confidence ?? 0}%
                   </span>
+                </div>
+                <div className="w-full lg:w-36 h-1 rounded-full bg-white/8 overflow-hidden">
+                  <div style={{ width: `${confPct}%` }} className={`h-full ${barClass}`} />
                 </div>
                 {sig && (
                   <span className="text-[11px] font-mono text-slate-500 tabular-nums">

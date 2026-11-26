@@ -1,13 +1,15 @@
 import { useState, type MouseEvent } from 'react';
-import { computeEMASeries } from '../engine/indicators';
-import type { Candle, Position } from '../engine/types';
+import { computeEMASeries, getTimeframeMeta } from '../engine/indicators';
+import type { Candle, Position, TimeframeKey } from '../engine/types';
 
 interface MarketMiniChartProps {
   candles: Candle[];
   activePosition: Position | null;
+  timeframe?: TimeframeKey;
 }
 
-export function MarketMiniChart({ candles, activePosition }: MarketMiniChartProps) {
+export function MarketMiniChart({ candles, activePosition, timeframe }: MarketMiniChartProps) {
+  const tfMeta = getTimeframeMeta(timeframe);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const viewCandles = candles.slice(-42);
 
@@ -81,17 +83,22 @@ export function MarketMiniChart({ candles, activePosition }: MarketMiniChartProp
       <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1.5 min-h-[16px]">
         {hoveredCandle ? (
           <span className="font-mono tabular-nums text-slate-300 truncate">
-            {new Date(hoveredCandle.time).toLocaleTimeString('vi-VN', {
-              hour: '2-digit',
-              minute: '2-digit',
-              hour12: false,
-            })}{' '}
+            {timeframe === '1d'
+              ? new Date(hoveredCandle.time).toLocaleDateString('vi-VN', {
+                  day: '2-digit',
+                  month: '2-digit',
+                })
+              : new Date(hoveredCandle.time).toLocaleTimeString('vi-VN', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  hour12: false,
+                })}{' '}
             · H ${hoveredCandle.high.toLocaleString('en-US', { maximumFractionDigits: 0 })} · L $
             {hoveredCandle.low.toLocaleString('en-US', { maximumFractionDigits: 0 })} · C $
             {hoveredCandle.close.toLocaleString('en-US', { maximumFractionDigits: 0 })}
           </span>
         ) : (
-          <span>BTC/USDT · M15</span>
+          <span>BTC/USDT · {tfMeta.shortLabel} ({tfMeta.groupLabel})</span>
         )}
         <span className="tabular-nums shrink-0 ml-2">
           <span className="text-amber-400">EMA21</span>

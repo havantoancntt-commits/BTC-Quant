@@ -1,8 +1,14 @@
-import { computeEMASeries, generateRealisticBTCSeries, sanitizeCandles } from './indicators';
+import {
+  computeEMASeries,
+  generateRealisticBTCSeries,
+  getTimeframeMeta,
+  sanitizeCandles,
+} from './indicators';
 import {
   computePerformanceStats,
   createInitialRiskAccountState,
   DEFAULT_SLIPPAGE_RATE,
+  MAKER_FEE_RATE,
   runPipelineCycle,
   TAKER_FEE_RATE,
 } from './multiAgentEngine';
@@ -11,6 +17,7 @@ import type {
   Candle,
   ClosedTrade,
   MarketRegime,
+  PendingAutoOrder,
   PerformanceStats,
   Position,
   RegimeBreakdownRow,
@@ -155,6 +162,8 @@ function runCoreSimulationLoop(
   fundingRate: number,
   slippageRate = DEFAULT_SLIPPAGE_RATE,
   warmupBars = 60,
+  executionLatencyBars = 0,
+  partialFillRatio = 1,
 ): {
   stats: PerformanceStats;
   trades: ClosedTrade[];
@@ -188,6 +197,7 @@ function runCoreSimulationLoop(
 
   let equity = config.initialCapital;
   let activePosition: Position | null = null;
+  let pendingAutoOrder: PendingAutoOrder | null = null;
   let accountState = createInitialRiskAccountState(config.initialCapital, candles[warmupBars].time);
   const trades: ClosedTrade[] = [];
   const equityHistory: number[] = [equity];
@@ -210,12 +220,16 @@ function runCoreSimulationLoop(
   let benchBtc = 0;
   const benchStartPrice = candles[warmupBars].close;
 
+  const clampedPartial = Math.min(1, Math.max(0.1, partialFillRatio));
+  const safeLatency = Math.max(0, Math.min(2, Math.floor(executionLatencyBars)));
+
   for (let i = warmupBars; i < candles.length; i++) {
     // Strictly causal sliding window: only past bars up to closed bar i (never future i+1!)
     const windowStart = Math.max(0, i - 220);
     const causalWindow = candles.slice(windowStart, i + 1);
     const barTime = candles[i].time;
     const barPrice = candles[i].close;
+    const hadPositionBefore = activePosition !== null;
 
     const res = runPipelineCycle({
       cycleId: i - warmupBars + 1,
@@ -223,6 +237,7 @@ function runCoreSimulationLoop(
       fundingRate: config.marketVenue === 'BINANCE_FUTURES' ? fundingRate : null,
       equity,
       activePosition,
+      pendingAutoOrder,
       config: { ...config, autoExecute: true },
       scenarioHint: 'auto_live',
       accountState,
@@ -233,6 +248,56 @@ function runCoreSimulationLoop(
 
     equity = res.equityAfter;
     activePosition = res.nextPosition;
+    pendingAutoOrder = res.nextPendingAutoOrder ?? null;
+
+    // Optional partial-fill & latency realism on newly opened position
+    const isPassiveLimitFill = Boolean(activePosition?.id.startsWith('AUTO-LMT-'));
+    if (!hadPositionBefore && activePosition && (clampedPartial < 1 || (safeLatency > 0 && !isPassiveLimitFill))) {
+      const delayedBarIdx = Math.min(candles.length - 1, i + safeLatency);
+      const fillPrice =
+        safeLatency > 0 && !isPassiveLimitFill
+          ? Number(
+              (
+                candles[delayedBarIdx].open *
+                (activePosition.side === 'LONG' ? 1 + slippageRate : 1 - slippageRate)
+              ).toFixed(2),
+            )
+          : activePosition.entryPrice;
+      const effectiveFeeRate = isPassiveLimitFill ? MAKER_FEE_RATE : TAKER_FEE_RATE;
+      const fillQty = Number((activePosition.sizeBtc * clampedPartial).toFixed(4));
+      if (fillQty > 0) {
+        const feeDelta = Number(
+          (
+            activePosition.feesPaidUsd -
+            fillPrice * fillQty * effectiveFeeRate
+          ).toFixed(2),
+        );
+        equity = Number((equity + feeDelta).toFixed(2));
+        const effLev = config.marketVenue === 'BINANCE_SPOT' ? 1 : Math.max(1, config.maxLeverage);
+        const priceShift = fillPrice - activePosition.entryPrice;
+        const newNotional = Number((fillPrice * fillQty).toFixed(2));
+        activePosition = {
+          ...activePosition,
+          entryPrice: fillPrice,
+          currentPrice: fillPrice,
+          stopLoss: Number((activePosition.stopLoss + priceShift).toFixed(2)),
+          initialStopLoss: Number((activePosition.initialStopLoss + priceShift).toFixed(2)),
+          takeProfit1: Number((activePosition.takeProfit1 + priceShift).toFixed(2)),
+          takeProfit2: Number((activePosition.takeProfit2 + priceShift).toFixed(2)),
+          liquidationPrice:
+            activePosition.liquidationPrice !== null
+              ? Number((activePosition.liquidationPrice + priceShift).toFixed(2))
+              : null,
+          sizeBtc: fillQty,
+          remainingBtc: fillQty,
+          notionalUsd: newNotional,
+          marginUsedUsd: Number((newNotional / effLev).toFixed(2)),
+          feesPaidUsd: Number((fillPrice * fillQty * effectiveFeeRate).toFixed(2)),
+          realizedPartialPnl: -Number((fillPrice * fillQty * effectiveFeeRate).toFixed(2)),
+        };
+      }
+    }
+
     if (res.nextAccountState) {
       accountState = res.nextAccountState;
     }
@@ -357,6 +422,8 @@ function evaluateBacktestFromSeries(params: {
   slippageRate?: number;
   runWalkForward?: boolean;
   runSensitivity?: boolean;
+  executionLatencyBars?: number;
+  partialFillRatio?: number;
 }): BacktestReport {
   const {
     candles,
@@ -367,9 +434,16 @@ function evaluateBacktestFromSeries(params: {
     slippageRate = DEFAULT_SLIPPAGE_RATE,
     runWalkForward = true,
     runSensitivity = true,
+    executionLatencyBars = 0,
+    partialFillRatio = 1,
   } = params;
 
-  const sanitized = sanitizeCandles(candles);
+  const inferredMinutes = candles.length >= 2 ? inferBarIntervalMinutes(candles) : getTimeframeMeta(config.tradingTimeframe).minutes;
+  const expectedStepMs =
+    mode === 'SIMULATED_DATA'
+      ? getTimeframeMeta(config.tradingTimeframe).stepMs
+      : inferredMinutes * 60_000;
+  const sanitized = sanitizeCandles(candles, expectedStepMs);
   const clean = sanitized.candles;
   const warnings: string[] = [];
 
@@ -387,7 +461,15 @@ function evaluateBacktestFromSeries(params: {
   }
 
   const warmup = Math.min(60, Math.max(20, Math.floor(clean.length * 0.15)));
-  const main = runCoreSimulationLoop(clean, config, fundingRate, slippageRate, warmup);
+  const main = runCoreSimulationLoop(
+    clean,
+    config,
+    fundingRate,
+    slippageRate,
+    warmup,
+    executionLatencyBars,
+    partialFillRatio,
+  );
 
   // 3-way Split: Train (50%) / Validation (25%) / Out-of-Sample (25%) + Walk-Forward windows
   let inSampleStats: PerformanceStats | null = null;
@@ -541,12 +623,18 @@ export function runSimulationBacktest(
   config: StrategyConfig,
   candleCount = 360,
 ): BacktestReport {
-  const series = generateRealisticBTCSeries(candleCount + 60, 88400, 20260915);
+  const tfMeta = getTimeframeMeta(config.tradingTimeframe);
+  const series = generateRealisticBTCSeries(
+    candleCount + 60,
+    88400,
+    20260915,
+    tfMeta.key,
+  );
   return evaluateBacktestFromSeries({
     candles: series,
     config,
     mode: 'SIMULATED_DATA',
-    dataSourceLabel: 'SIMULATED DATA · Chuỗi tổng hợp kiểm thử logic',
+    dataSourceLabel: `SIMULATED DATA (${tfMeta.shortLabel} · ${tfMeta.groupLabel}) · Chuỗi tổng hợp kiểm thử logic`,
     fundingRate: 0.00012,
     slippageRate: DEFAULT_SLIPPAGE_RATE,
   });
@@ -564,6 +652,8 @@ export function runHistoricalBacktest(params: {
   dataSourceLabel: string;
   fundingRate?: number;
   slippageRate?: number;
+  executionLatencyBars?: number;
+  partialFillRatio?: number;
 }): BacktestReport {
   return evaluateBacktestFromSeries({
     candles: params.candles,
@@ -572,5 +662,7 @@ export function runHistoricalBacktest(params: {
     dataSourceLabel: params.dataSourceLabel,
     fundingRate: params.fundingRate ?? 0.0001,
     slippageRate: params.slippageRate ?? DEFAULT_SLIPPAGE_RATE,
+    executionLatencyBars: params.executionLatencyBars ?? 0,
+    partialFillRatio: params.partialFillRatio ?? 1,
   });
 }

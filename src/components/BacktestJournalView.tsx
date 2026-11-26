@@ -1,17 +1,56 @@
-import { useMemo, useState, type ChangeEvent, type MouseEvent } from 'react';
-import { AlertTriangle, Database, Download, Upload } from 'lucide-react';
+import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
+import { AlertTriangle, Database, Download, TrendingUp, Upload } from 'lucide-react';
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  Line,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import { formatTradesAsCsv } from '../engine/multiAgentEngine';
 import {
   parseHistoricalCsv,
   runHistoricalBacktest,
   runSimulationBacktest,
 } from '../engine/backtestEngine';
-import type { BacktestReport, ClosedTrade, StrategyConfig, TimeframeKey } from '../engine/types';
+import type {
+  BacktestReport,
+  ClosedTrade,
+  Position,
+  StrategyConfig,
+  TimeframeKey,
+} from '../engine/types';
 
 interface BacktestJournalViewProps {
   config: StrategyConfig;
   liveTrades: ClosedTrade[];
-  initialBacktest: BacktestReport;
+  equityHistory?: number[];
+  currentEquity?: number;
+  activePosition?: Position | null;
+  initialBacktest?: BacktestReport;
+}
+
+interface LiveEquityChartPoint {
+  idx: number;
+  label: string;
+  equity: number;
+  deltaUsd: number;
+  pctChange: number;
+  event: string;
+  timestamp: number;
+}
+
+interface BacktestCurvePoint {
+  label: string;
+  time: number;
+  equity: number;
+  benchmarkEquity: number;
+  buyHoldEquity: number;
+  price: number;
 }
 
 type TradeFilter = 'ALL' | 'WIN' | 'LOSS' | 'LONG' | 'SHORT';
@@ -23,19 +62,112 @@ function formatUsd(val: number, decimals = 0): string {
   });
 }
 
+function formatAxisUsd(val: number): string {
+  if (!Number.isFinite(val)) return '$0';
+  if (Math.abs(val) >= 1000) {
+    return `$${(val / 1000).toFixed(val % 1000 === 0 ? 0 : 1)}k`;
+  }
+  return `$${val.toFixed(0)}`;
+}
+
+function LiveEquityTooltip({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: Array<{ payload?: LiveEquityChartPoint }>;
+}) {
+  const pt = payload?.[0]?.payload;
+  if (!active || !pt) return null;
+  return (
+    <div className="rounded-lg bg-[#090F1A]/95 border border-white/15 px-3 py-2 shadow-xl text-xs font-mono tabular-nums space-y-1">
+      <div className="flex items-center justify-between gap-4 text-slate-300">
+        <span className="font-sans font-semibold text-slate-100">{pt.event}</span>
+        <span className="text-slate-400">
+          {new Date(pt.timestamp).toLocaleTimeString('vi-VN', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: false,
+          })}
+        </span>
+      </div>
+      <div className="text-sm font-bold text-slate-50">${formatUsd(pt.equity, 2)}</div>
+      <div className={pt.deltaUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+        {pt.deltaUsd >= 0 ? '+' : ''}${formatUsd(pt.deltaUsd, 2)} ({pt.pctChange >= 0 ? '+' : ''}
+        {pt.pctChange.toFixed(2)}%)
+      </div>
+    </div>
+  );
+}
+
+function BacktestCurveTooltip({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: Array<{ payload?: BacktestCurvePoint }>;
+}) {
+  const pt = payload?.[0]?.payload;
+  if (!active || !pt) return null;
+  return (
+    <div className="rounded-lg bg-[#090F1A]/95 border border-white/15 px-3 py-2 shadow-xl text-xs font-mono tabular-nums space-y-1">
+      <div className="text-amber-300 font-semibold">
+        {new Date(pt.time).toLocaleString('vi-VN', {
+          day: '2-digit',
+          month: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        })}
+      </div>
+      <div className="text-emerald-400">Chiến lược: ${formatUsd(pt.equity)}</div>
+      <div className="text-sky-400">EMA21/50: ${formatUsd(pt.benchmarkEquity)}</div>
+      <div className="text-slate-300">Buy &amp; Hold: ${formatUsd(pt.buyHoldEquity)}</div>
+      <div className="text-slate-400">Giá BTC: ${formatUsd(pt.price)}</div>
+    </div>
+  );
+}
+
 export function BacktestJournalView({
   config,
   liveTrades,
+  equityHistory,
+  currentEquity,
+  activePosition,
   initialBacktest,
 }: BacktestJournalViewProps) {
-  const [report, setReport] = useState<BacktestReport>(initialBacktest);
   const [simHorizon, setSimHorizon] = useState<number>(360);
-  const [histInterval, setHistInterval] = useState<TimeframeKey>('15m');
+  const [report, setReport] = useState<BacktestReport>(
+    () => initialBacktest ?? runSimulationBacktest(config, 360),
+  );
+  const [histInterval, setHistInterval] = useState<TimeframeKey>(config.tradingTimeframe ?? '15m');
   const [loadingHist, setLoadingHist] = useState<boolean>(false);
   const [histError, setHistError] = useState<string | null>(null);
   const [filter, setFilter] = useState<TradeFilter>('ALL');
   const [sourceTab, setSourceTab] = useState<'backtest' | 'live'>('backtest');
-  const [hoverCurveIdx, setHoverCurveIdx] = useState<number | null>(null);
+  const [liveMtMSamples, setLiveMtMSamples] = useState<
+    Array<{ time: number; equity: number; label: string }>
+  >([]);
+
+  useEffect(() => {
+    setHistInterval(config.tradingTimeframe ?? '15m');
+  }, [config.tradingTimeframe]);
+
+  useEffect(() => {
+    if (initialBacktest) {
+      setReport(initialBacktest);
+    } else {
+      setReport((prev) => (prev.isSimulatedData ? runSimulationBacktest(config, simHorizon) : prev));
+    }
+  }, [config, simHorizon, initialBacktest]);
+
+  const barTfBadge =
+    report.barIntervalMinutes < 60
+      ? `${report.barIntervalMinutes}m`
+      : report.barIntervalMinutes < 1440
+        ? `${report.barIntervalMinutes / 60}h`
+        : '1d';
 
   const handleRunSimulation = (count: number) => {
     setHistError(null);
@@ -111,34 +243,187 @@ export function BacktestJournalView({
     });
   }, [activeTrades, filter]);
 
-  // Multi-Line SVG Curve: Strategy Equity + Buy & Hold + EMA21/50 Benchmark
-  const equitySvg = useMemo(() => {
+  const resolvedHistory = useMemo(() => {
+    if (Array.isArray(equityHistory) && equityHistory.length > 0) {
+      return equityHistory;
+    }
+    return [config.initialCapital];
+  }, [equityHistory, config.initialCapital]);
+
+  const initialSessionCapital = resolvedHistory[0] ?? config.initialCapital;
+  const effectiveLiveEquity =
+    typeof currentEquity === 'number' && Number.isFinite(currentEquity)
+      ? currentEquity
+      : resolvedHistory[resolvedHistory.length - 1] ?? initialSessionCapital;
+
+  // Record rolling real-time MtM ticks when live equity fluctuates while holding an active position
+  useEffect(() => {
+    if (resolvedHistory.length <= 1 && !activePosition) {
+      setLiveMtMSamples([]);
+      return;
+    }
+    if (!activePosition) return;
+    setLiveMtMSamples((prev) => {
+      const last = prev[prev.length - 1];
+      const now = Date.now();
+      if (last && Math.abs(last.equity - effectiveLiveEquity) < 0.05 && now - last.time < 4000) {
+        return prev;
+      }
+      const next = [
+        ...prev.slice(-39),
+        {
+          time: now,
+          equity: Number(effectiveLiveEquity.toFixed(2)),
+          label: new Date(now).toLocaleTimeString('vi-VN', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: false,
+          }),
+        },
+      ];
+      return next;
+    });
+  }, [effectiveLiveEquity, activePosition, resolvedHistory.length]);
+
+  const liveEquityChart = useMemo(() => {
+    const chronoTrades = [...liveTrades].sort((a, b) => a.closedAt - b.closedAt);
+    const points: LiveEquityChartPoint[] = resolvedHistory.map((eq, idx) => {
+      const rounded = Number(eq.toFixed(2));
+      const deltaUsd = Number((rounded - initialSessionCapital).toFixed(2));
+      const pctChange =
+        initialSessionCapital > 0 ? (deltaUsd / initialSessionCapital) * 100 : 0;
+
+      if (idx === 0) {
+        return {
+          idx,
+          label: 'Khởi điểm',
+          equity: rounded,
+          deltaUsd: 0,
+          pctChange: 0,
+          event: 'Vốn Khởi tạo Phiên',
+          timestamp: chronoTrades[0]?.openedAt ?? Date.now(),
+        };
+      }
+
+      const trade = chronoTrades[idx - 1];
+      const timeMs = trade?.closedAt ?? Date.now();
+      return {
+        idx,
+        label: trade
+          ? new Date(timeMs).toLocaleTimeString('vi-VN', {
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: false,
+            })
+          : `#${idx}`,
+        equity: rounded,
+        deltaUsd,
+        pctChange,
+        event: trade ? `${trade.id} (${trade.side} · ${trade.outcome})` : `Mốc vốn #${idx}`,
+        timestamp: timeMs,
+      };
+    });
+
+    if (liveMtMSamples.length > 0 && activePosition) {
+      liveMtMSamples.forEach((sample, sIdx) => {
+        const deltaUsd = Number((sample.equity - initialSessionCapital).toFixed(2));
+        const pctChange =
+          initialSessionCapital > 0 ? (deltaUsd / initialSessionCapital) * 100 : 0;
+        points.push({
+          idx: points.length + sIdx,
+          label: sample.label,
+          equity: sample.equity,
+          deltaUsd,
+          pctChange,
+          event: `Live MtM (${activePosition.side})`,
+          timestamp: sample.time,
+        });
+      });
+    } else {
+      const lastRecorded = points[points.length - 1]?.equity ?? initialSessionCapital;
+      if (points.length === 1 || Math.abs(effectiveLiveEquity - lastRecorded) >= 0.01) {
+        const rounded = Number(effectiveLiveEquity.toFixed(2));
+        const deltaUsd = Number((rounded - initialSessionCapital).toFixed(2));
+        const pctChange =
+          initialSessionCapital > 0 ? (deltaUsd / initialSessionCapital) * 100 : 0;
+        const now = Date.now();
+        points.push({
+          idx: points.length,
+          label: 'Hiện tại',
+          equity: rounded,
+          deltaUsd,
+          pctChange,
+          event: activePosition ? `Live MtM (${activePosition.side})` : 'Vốn Hiện tại',
+          timestamp: now,
+        });
+      }
+    }
+
+    const values = points.map((p) => p.equity);
+    const minEq = Math.min(...values, initialSessionCapital);
+    const maxEq = Math.max(...values, initialSessionCapital);
+    const pad = Math.max((maxEq - minEq) * 0.15, initialSessionCapital * 0.0025);
+
+    let peak = initialSessionCapital;
+    let maxDrawdownPct = 0;
+    for (const val of values) {
+      if (val > peak) peak = val;
+      if (peak > 0) {
+        const dd = ((peak - val) / peak) * 100;
+        if (dd > maxDrawdownPct) maxDrawdownPct = dd;
+      }
+    }
+
+    const totalDelta = Number((effectiveLiveEquity - initialSessionCapital).toFixed(2));
+    const totalPct =
+      initialSessionCapital > 0 ? (totalDelta / initialSessionCapital) * 100 : 0;
+
+    return {
+      points,
+      domainMin: Number((minEq - pad).toFixed(2)),
+      domainMax: Number((maxEq + pad).toFixed(2)),
+      peakEquity: peak,
+      maxDrawdownPct,
+      totalDelta,
+      totalPct,
+      isPositive: totalDelta >= 0,
+    };
+  }, [
+    resolvedHistory,
+    liveTrades,
+    liveMtMSamples,
+    activePosition,
+    effectiveLiveEquity,
+    initialSessionCapital,
+  ]);
+
+  const backtestCurveData = useMemo(() => {
     const pts = report.equityCurve;
     if (pts.length < 2) return null;
-    const allVals = pts.flatMap((p) => [p.equity, p.buyHoldEquity, p.benchmarkEquity ?? p.buyHoldEquity]);
+    const rows: BacktestCurvePoint[] = pts.map((p) => ({
+      label: new Date(p.time).toLocaleTimeString('vi-VN', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }),
+      time: p.time,
+      equity: Number(p.equity.toFixed(2)),
+      benchmarkEquity: Number((p.benchmarkEquity ?? p.buyHoldEquity).toFixed(2)),
+      buyHoldEquity: Number(p.buyHoldEquity.toFixed(2)),
+      price: Number(p.price.toFixed(2)),
+    }));
+    const allVals = rows.flatMap((r) => [r.equity, r.benchmarkEquity, r.buyHoldEquity]);
     const minEq = Math.min(...allVals);
     const maxEq = Math.max(...allVals);
-    const range = Math.max(maxEq - minEq, 1);
-    const w = 880;
-    const h = 220;
-    const padX = 12;
-    const padY = 16;
-
-    const toCoords = (selector: (p: (typeof pts)[number]) => number) =>
-      pts.map((p, idx) => {
-        const x = padX + (idx / (pts.length - 1)) * (w - padX * 2);
-        const y = padY + (1 - (selector(p) - minEq) / range) * (h - padY * 2);
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      });
-
-    const stratCoords = toCoords((p) => p.equity);
-    const bhCoords = toCoords((p) => p.buyHoldEquity);
-    const emaBenchCoords = toCoords((p) => p.benchmarkEquity ?? p.buyHoldEquity);
-    const linePath = `M${stratCoords.join(' L')}`;
-    const bhPath = `M${bhCoords.join(' L')}`;
-    const emaBenchPath = `M${emaBenchCoords.join(' L')}`;
-    const areaPath = `${linePath} L${(w - padX).toFixed(1)},${h - padY} L${padX},${h - padY} Z`;
-    return { w, h, linePath, bhPath, emaBenchPath, areaPath, minEq, maxEq };
+    const pad = Math.max((maxEq - minEq) * 0.08, 100);
+    return {
+      rows,
+      minEq,
+      maxEq,
+      domainMin: Number((minEq - pad).toFixed(2)),
+      domainMax: Number((maxEq + pad).toFixed(2)),
+    };
   }, [report.equityCurve]);
 
   const handleExportCsv = () => {
@@ -153,11 +438,6 @@ export function BacktestJournalView({
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
   };
-
-  const hoveredCurvePoint =
-    hoverCurveIdx !== null && hoverCurveIdx >= 0 && hoverCurveIdx < report.equityCurve.length
-      ? report.equityCurve[hoverCurveIdx]
-      : null;
 
   const totalCostsUsd =
     report.stats.totalFeesUsd + report.stats.totalFundingUsd + report.stats.totalSlippageUsd;
@@ -205,13 +485,24 @@ export function BacktestJournalView({
 
           <select
             aria-label="Khung thời gian dữ liệu lịch sử"
+            data-testid="backtest-interval-select"
             value={histInterval}
             onChange={(e) => setHistInterval(e.target.value as TimeframeKey)}
-            className="px-2.5 py-2 text-xs bg-[#111827] text-slate-200 border border-white/12 rounded-lg focus:outline-none focus:border-amber-400 cursor-pointer"
+            className="px-2.5 py-2 text-xs font-mono bg-[#111827] text-slate-200 border border-white/12 rounded-lg focus:outline-none focus:border-amber-400 cursor-pointer"
           >
-            <option value="15m">15m</option>
-            <option value="1h">1h</option>
-            <option value="4h">4h</option>
+            <optgroup label="Khung Phút">
+              <option value="1m">1m</option>
+              <option value="5m">5m</option>
+              <option value="15m">15m</option>
+              <option value="30m">30m</option>
+            </optgroup>
+            <optgroup label="Khung Giờ">
+              <option value="1h">1h</option>
+              <option value="4h">4h</option>
+            </optgroup>
+            <optgroup label="Khung Ngày">
+              <option value="1d">1d</option>
+            </optgroup>
           </select>
 
           <button
@@ -390,20 +681,147 @@ export function BacktestJournalView({
           <span className="text-rose-400">-${formatUsd(report.stats.avgLossUsd)}</span>
         </div>
         <div>
-          <span className="font-sans text-slate-500 block">Fees / Slip / Funding</span>
+          <span className="font-sans text-slate-500 block">Fees / Slip / Turnover</span>
           <span className="text-slate-200">
-            ${formatUsd(report.stats.totalFeesUsd, 1)} / ${formatUsd(report.stats.totalSlippageUsd, 1)} / ${formatUsd(report.stats.totalFundingUsd, 1)}
+            ${formatUsd(report.stats.totalFeesUsd, 1)} / ${formatUsd(report.stats.totalSlippageUsd, 1)} ·{' '}
+            {report.stats.turnoverRatio ?? 0}x
           </span>
         </div>
       </div>
 
-      {/* Equity Curve vs Buy & Hold */}
-      {equitySvg && (
-        <div className="bg-[#0C121E] border border-white/10 rounded-xl p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <div className="flex items-center gap-4">
+      {/* Real-Time Live Equity History AreaChart (Recharts) */}
+      <section
+        aria-label="Biểu đồ diễn biến vốn thực tế theo thời gian thực"
+        data-testid="live-equity-recharts-card"
+        className="bg-[#0C121E] border border-white/10 rounded-xl p-5 space-y-4"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <TrendingUp className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
               <h2 className="font-display text-sm font-semibold text-slate-100">
-                Đường cong Vốn vs Buy &amp; Hold ({report.candlesTested} nến)
+                Diễn biến Vốn Phiên Thực tế (Real-Time Equity History)
+              </h2>
+              <span
+                className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded border whitespace-nowrap shrink-0 ${
+                  activePosition
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
+                    : 'bg-white/6 text-slate-300 border-white/12'
+                }`}
+              >
+                {activePosition
+                  ? `LIVE MtM · ${activePosition.side}`
+                  : `${resolvedHistory.length} mốc vốn`}
+              </span>
+            </div>
+            <p className="text-xs text-slate-400">
+              Cập nhật theo thời gian thực khi khớp lệnh, chốt từng phần TP1, tất toán hoặc biến động Mark-to-Market.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums">
+            <div>
+              <span className="font-sans text-[11px] text-slate-500 block">Vốn hiện tại</span>
+              <span className="text-sm font-bold text-slate-50">
+                ${formatUsd(effectiveLiveEquity, 2)}
+              </span>
+            </div>
+            <div>
+              <span className="font-sans text-[11px] text-slate-500 block">Biến động Phiên</span>
+              <span
+                className={`text-sm font-bold ${
+                  liveEquityChart.isPositive ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                {liveEquityChart.totalDelta >= 0 ? '+' : ''}$
+                {formatUsd(liveEquityChart.totalDelta, 2)} ({liveEquityChart.totalPct >= 0 ? '+' : ''}
+                {liveEquityChart.totalPct.toFixed(2)}%)
+              </span>
+            </div>
+            <div>
+              <span className="font-sans text-[11px] text-slate-500 block">Đỉnh / MaxDD Phiên</span>
+              <span className="text-slate-200">
+                ${formatUsd(liveEquityChart.peakEquity)} ·{' '}
+                <span className="text-rose-400">-{liveEquityChart.maxDrawdownPct.toFixed(2)}%</span>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="w-full h-60 min-w-0 bg-[#070B12] rounded-lg border border-white/8 pt-3 pr-3 pb-1 pl-1">
+          <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={200}>
+            <AreaChart
+              data={liveEquityChart.points}
+              margin={{ top: 10, right: 20, left: 6, bottom: 4 }}
+            >
+              <defs>
+                <linearGradient id="liveEquityFill" x1="0" y1="0" x2="0" y2="1">
+                  <stop
+                    offset="0%"
+                    stopColor={liveEquityChart.isPositive ? '#10B981' : '#F43F5E'}
+                    stopOpacity={0.34}
+                  />
+                  <stop
+                    offset="100%"
+                    stopColor={liveEquityChart.isPositive ? '#10B981' : '#F43F5E'}
+                    stopOpacity={0.0}
+                  />
+                </linearGradient>
+              </defs>
+              <CartesianGrid stroke="rgba(148,163,184,0.10)" strokeDasharray="3 3" vertical={false} />
+              <XAxis
+                dataKey="label"
+                padding={{ left: 18, right: 22 }}
+                tick={{ fill: '#94A3B8', fontSize: 11, fontFamily: 'ui-monospace, monospace' }}
+                axisLine={{ stroke: 'rgba(148,163,184,0.18)' }}
+                tickLine={false}
+                minTickGap={24}
+              />
+              <YAxis
+                domain={[liveEquityChart.domainMin, liveEquityChart.domainMax]}
+                tickFormatter={formatAxisUsd}
+                width={60}
+                tick={{ fill: '#94A3B8', fontSize: 11, fontFamily: 'ui-monospace, monospace' }}
+                axisLine={false}
+                tickLine={false}
+              />
+              <Tooltip content={<LiveEquityTooltip />} />
+              <ReferenceLine
+                y={initialSessionCapital}
+                stroke="rgba(245, 158, 11, 0.55)"
+                strokeDasharray="4 4"
+                label={{
+                  value: `Vốn gốc $${formatUsd(initialSessionCapital)}`,
+                  position: 'insideTopRight',
+                  fill: '#FBBF24',
+                  fontSize: 10,
+                }}
+              />
+              <Area
+                type="monotone"
+                dataKey="equity"
+                name="Vốn Thực tế"
+                stroke={liveEquityChart.isPositive ? '#10B981' : '#F43F5E'}
+                strokeWidth={2.4}
+                fill="url(#liveEquityFill)"
+                isAnimationActive={false}
+                activeDot={{ r: 5, stroke: '#070B12', strokeWidth: 2 }}
+              />
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
+      </section>
+
+      {/* Equity Curve vs Buy & Hold (Recharts AreaChart) */}
+      {backtestCurveData && (
+        <div
+          data-testid="backtest-equity-recharts-card"
+          className="bg-[#0C121E] border border-white/10 rounded-xl p-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div className="flex flex-wrap items-center gap-4">
+              <h2 className="font-display text-sm font-semibold text-slate-100">
+                Đường cong Vốn Backtest vs Buy &amp; Hold ({report.candlesTested} nến · khung {barTfBadge})
               </h2>
               <div className="flex items-center gap-3 text-[11px] font-mono">
                 <span className="text-emerald-400">— Chiến lược</span>
@@ -411,70 +829,75 @@ export function BacktestJournalView({
                 <span className="text-slate-400">--- Buy &amp; Hold</span>
               </div>
             </div>
-            {hoveredCurvePoint ? (
-              <span className="font-mono text-xs tabular-nums text-amber-300">
-                {new Date(hoveredCurvePoint.time).toLocaleString('vi-VN', {
-                  day: '2-digit',
-                  month: '2-digit',
-                  hour: '2-digit',
-                  minute: '2-digit',
-                  hour12: false,
-                })}{' '}
-                · Chiến lược ${formatUsd(hoveredCurvePoint.equity)} · EMA ${formatUsd(hoveredCurvePoint.benchmarkEquity ?? hoveredCurvePoint.buyHoldEquity)} · B&amp;H ${formatUsd(hoveredCurvePoint.buyHoldEquity)} · BTC ${formatUsd(hoveredCurvePoint.price)}
-              </span>
-            ) : (
-              <span className="font-mono text-xs tabular-nums text-slate-400">
-                Min ${formatUsd(equitySvg.minEq)} · Max ${formatUsd(equitySvg.maxEq)}
-              </span>
-            )}
+            <span className="font-mono text-xs tabular-nums text-slate-400">
+              Min ${formatUsd(backtestCurveData.minEq)} · Max ${formatUsd(backtestCurveData.maxEq)}
+            </span>
           </div>
-          <svg
-            viewBox={`0 0 ${equitySvg.w} ${equitySvg.h}`}
-            onMouseMove={(e: MouseEvent<SVGSVGElement>) => {
-              const rect = e.currentTarget.getBoundingClientRect();
-              const relX = ((e.clientX - rect.left) / Math.max(rect.width, 1)) * equitySvg.w;
-              const norm = Math.max(0, Math.min(1, (relX - 12) / (equitySvg.w - 24)));
-              setHoverCurveIdx(Math.round(norm * (report.equityCurve.length - 1)));
-            }}
-            onMouseLeave={() => setHoverCurveIdx(null)}
-            className="w-full h-56 bg-[#070B12] rounded-lg border border-white/8 cursor-crosshair"
-            role="img"
-            aria-label="Biểu đồ đường cong vốn Backtest so với Buy and Hold"
-          >
-            <defs>
-              <linearGradient id="equityGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#10B981" stopOpacity="0.28" />
-                <stop offset="100%" stopColor="#10B981" stopOpacity="0.0" />
-              </linearGradient>
-            </defs>
-            <path d={equitySvg.areaPath} fill="url(#equityGrad)" />
-            <path
-              d={equitySvg.bhPath}
-              fill="none"
-              stroke="#64748B"
-              strokeWidth="1.5"
-              strokeDasharray="4 4"
-            />
-            <path
-              d={equitySvg.emaBenchPath}
-              fill="none"
-              stroke="#38BDF8"
-              strokeWidth="1.4"
-              strokeDasharray="3 3"
-            />
-            <path d={equitySvg.linePath} fill="none" stroke="#10B981" strokeWidth="2.2" />
-            {hoveredCurvePoint && hoverCurveIdx !== null && (
-              <line
-                x1={12 + (hoverCurveIdx / Math.max(report.equityCurve.length - 1, 1)) * (equitySvg.w - 24)}
-                y1={12}
-                x2={12 + (hoverCurveIdx / Math.max(report.equityCurve.length - 1, 1)) * (equitySvg.w - 24)}
-                y2={equitySvg.h - 12}
-                stroke="rgba(251,191,36,0.55)"
-                strokeWidth="1"
-                strokeDasharray="3 3"
-              />
-            )}
-          </svg>
+          <div className="w-full h-60 min-w-0 bg-[#070B12] rounded-lg border border-white/8 pt-3 pr-3 pb-1 pl-1">
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={200}>
+              <AreaChart
+                data={backtestCurveData.rows}
+                margin={{ top: 10, right: 20, left: 6, bottom: 4 }}
+              >
+                <defs>
+                  <linearGradient id="equityGradRecharts" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#10B981" stopOpacity={0.30} />
+                    <stop offset="100%" stopColor="#10B981" stopOpacity={0.0} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid stroke="rgba(148,163,184,0.10)" strokeDasharray="3 3" vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  padding={{ left: 12, right: 16 }}
+                  tick={{ fill: '#94A3B8', fontSize: 11, fontFamily: 'ui-monospace, monospace' }}
+                  axisLine={{ stroke: 'rgba(148,163,184,0.18)' }}
+                  tickLine={false}
+                  minTickGap={36}
+                />
+                <YAxis
+                  domain={[backtestCurveData.domainMin, backtestCurveData.domainMax]}
+                  tickFormatter={formatAxisUsd}
+                  width={60}
+                  tick={{ fill: '#94A3B8', fontSize: 11, fontFamily: 'ui-monospace, monospace' }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <Tooltip content={<BacktestCurveTooltip />} />
+                <ReferenceLine
+                  y={config.initialCapital}
+                  stroke="rgba(245, 158, 11, 0.4)"
+                  strokeDasharray="3 3"
+                />
+                <Line
+                  type="monotone"
+                  dataKey="buyHoldEquity"
+                  stroke="#64748B"
+                  strokeWidth={1.5}
+                  strokeDasharray="4 4"
+                  dot={false}
+                  isAnimationActive={false}
+                />
+                <Line
+                  type="monotone"
+                  dataKey="benchmarkEquity"
+                  stroke="#38BDF8"
+                  strokeWidth={1.5}
+                  strokeDasharray="3 3"
+                  dot={false}
+                  isAnimationActive={false}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="equity"
+                  stroke="#10B981"
+                  strokeWidth={2.2}
+                  fill="url(#equityGradRecharts)"
+                  isAnimationActive={false}
+                  activeDot={{ r: 4, stroke: '#070B12', strokeWidth: 2 }}
+                />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
         </div>
       )}
 

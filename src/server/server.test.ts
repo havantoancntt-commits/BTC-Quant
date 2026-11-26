@@ -10,6 +10,7 @@ import {
   ExchangeExecutionService,
   MAKER_FEE_RATE,
   floorToStepSize,
+  parseBinanceExchangeInfoFilters,
   quantizeAndValidateOrder,
   roundToTickSize,
   signBinanceQuery,
@@ -17,11 +18,21 @@ import {
 import {
   buildExchangeHtfContext,
   computeFeedHealthStatus,
+  validateOrderbookTop,
 } from './marketDataService';
 import { QuantRepository, redactSensitiveText } from './repository';
+import {
+  MultiExchangeHub,
+  TOP_EXCHANGES_CATALOG,
+  buildCoinbaseCdpOrLegacyHint,
+  signBitgetV2,
+  signBybitV5,
+  signKrakenPrivate,
+  signOkxV5,
+} from './exchangeConnectors';
 import { createQuantServerApp } from '../../server';
 
-test('Exchange precision filters: tickSize, stepSize floor, minQty, minNotional validation', () => {
+test('Exchange precision filters: tickSize, stepSize floor, minQty, minNotional validation & exchangeInfo parsing', () => {
   assert.equal(roundToTickSize(92345.678, 0.01), 92345.68);
   assert.equal(floorToStepSize(0.123456, 0.00001), 0.12345);
 
@@ -41,15 +52,34 @@ test('Exchange precision filters: tickSize, stepSize floor, minQty, minNotional 
   });
   assert.equal(tinyOrder.valid, false);
   assert.ok(tinyOrder.error?.includes('minNotional'));
+
+  const parsedFilters = parseBinanceExchangeInfoFilters({
+    status: 'TRADING',
+    filters: [
+      { filterType: 'PRICE_FILTER', tickSize: '0.10' },
+      { filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001' },
+      { filterType: 'MIN_NOTIONAL', minNotional: '5' },
+    ],
+  });
+  assert.equal(parsedFilters.tickSize, 0.1);
+  assert.equal(parsedFilters.stepSize, 0.001);
+  assert.equal(parsedFilters.minNotional, 5);
+  assert.equal(parsedFilters.source, 'EXCHANGE_INFO');
 });
 
 test('HMAC-SHA256 Binance query signature matches expected deterministic hex output', () => {
-  const sig = signBinanceQuery('symbol=BTCUSDT&side=BUY&type=MARKET&quantity=0.01&timestamp=1700000000000', 'test_secret');
+  const sig = signBinanceQuery(
+    'symbol=BTCUSDT&side=BUY&type=MARKET&quantity=0.01&timestamp=1700000000000',
+    'test_secret',
+  );
   assert.equal(sig.length, 64);
   assert.match(sig, /^[0-9a-f]{64}$/);
   assert.equal(
     sig,
-    signBinanceQuery('symbol=BTCUSDT&side=BUY&type=MARKET&quantity=0.01&timestamp=1700000000000', 'test_secret'),
+    signBinanceQuery(
+      'symbol=BTCUSDT&side=BUY&type=MARKET&quantity=0.01&timestamp=1700000000000',
+      'test_secret',
+    ),
   );
 });
 
@@ -62,7 +92,7 @@ test('redactSensitiveText scrubs API keys, secrets, tokens, and headers from log
   assert.ok(scrubbed.includes('[REDACTED]'));
 });
 
-test('MarketDataService HTF context and feed health status distinguish HEALTHY/STALE/INCOMPLETE/DISCONNECTED', () => {
+test('MarketDataService HTF context, orderbook cross validation, and feed health statuses', () => {
   const risingCloses = Array.from({ length: 60 }, (_, i) => 85000 + i * 250);
   const htf = buildExchangeHtfContext({
     m5Closes: risingCloses,
@@ -74,6 +104,11 @@ test('MarketDataService HTF context and feed health status distinguish HEALTHY/S
   assert.equal(htf.h1Bias, 'LONG');
   assert.equal(htf.h4Bias, 'LONG');
   assert.equal(htf.d1Bias, 'LONG');
+
+  assert.equal(validateOrderbookTop(92000, 92001).valid, true);
+  assert.equal(validateOrderbookTop(92005, 92000).valid, false); // crossed book rejected
+  assert.equal(validateOrderbookTop(92000, 92000).valid, false); // locked zero-spread crossed rejected
+  assert.equal(validateOrderbookTop(NaN, 92000).valid, false);
 
   const now = 1_700_000_000_000;
   assert.equal(
@@ -94,11 +129,15 @@ test('MarketDataService HTF context and feed health status distinguish HEALTHY/S
   );
 });
 
-test('SQLite QuantRepository persists config, trades, orders, risk events, and redacts logs across re-open', () => {
+test('SQLite QuantRepository persists config/trades, schema_migrations v3, integrity check, backup, and log redaction', () => {
   const tmpFile = path.join(os.tmpdir(), `aegis-repo-test-${Date.now()}.sqlite`);
+  const backupFile = path.join(os.tmpdir(), `aegis-repo-bak-${Date.now()}.sqlite`);
   try {
     const repo1 = new QuantRepository(tmpFile);
     assert.equal(repo1.ping(), true);
+    assert.ok(repo1.getSchemaVersion() >= 3, 'Schema migrations must apply through v3');
+    assert.equal(repo1.runIntegrityCheck().ok, true);
+
     const cfg = repo1.getConfig();
     repo1.saveConfig({ ...cfg, marketVenue: 'BINANCE_FUTURES', maxLeverage: 4 });
     repo1.upsertTrade({
@@ -123,6 +162,10 @@ test('SQLite QuantRepository persists config, trades, orders, risk events, and r
       regime: 'Mở rộng Xu hướng Tăng',
     });
     repo1.log('WARN', 'AUTH_TEST', 'apiKey=SECRET_TOKEN_XYZ failed');
+    const backedUp = repo1.backupTo(backupFile);
+    assert.equal(backedUp.ok, true);
+    assert.equal(backedUp.path, backupFile);
+    assert.ok(fs.existsSync(backupFile));
     repo1.close();
 
     // Re-open fresh instance from same SQLite file
@@ -140,10 +183,11 @@ test('SQLite QuantRepository persists config, trades, orders, risk events, and r
     fs.rmSync(tmpFile, { force: true });
     fs.rmSync(`${tmpFile}-wal`, { force: true });
     fs.rmSync(`${tmpFile}-shm`, { force: true });
+    fs.rmSync(backupFile, { force: true });
   }
 });
 
-test('ExchangeExecutionService enforces idempotency, Paper MARKET & LIMIT resting/matching/cancel/expiry, and locks LIVE trading by default', async () => {
+test('ExchangeExecutionService: Paper LIMIT ACKNOWLEDGED/matching/EXPIRED, LIVE locked, and mocked Binance Testnet LIMIT/SL/TP/Cancel/Reconcile', async () => {
   const repo = new QuantRepository(':memory:');
   const execSvc = new ExchangeExecutionService(repo);
 
@@ -173,7 +217,7 @@ test('ExchangeExecutionService enforces idempotency, Paper MARKET & LIMIT restin
   assert.equal(paperDup.exchangeOrderId, paper1.exchangeOrderId);
   assert.equal(repo.getOrders(10).length, 1);
 
-  // Resting BUY LIMIT below market -> NEW + locks pending margin
+  // Resting BUY LIMIT below market -> ACKNOWLEDGED + locks pending margin
   const restingLimit = await execSvc.executeOrder({
     clientOrderId: 'ORD-LIMIT-REST',
     mode: 'PAPER',
@@ -185,7 +229,7 @@ test('ExchangeExecutionService enforces idempotency, Paper MARKET & LIMIT restin
     referencePrice: 91000,
     limitPrice: 89000,
   });
-  assert.equal(restingLimit.status, 'NEW');
+  assert.equal(restingLimit.status, 'ACKNOWLEDGED');
   assert.equal(restingLimit.limitPrice, 89000);
   assert.equal(restingLimit.executedQtyBtc, 0);
 
@@ -201,7 +245,7 @@ test('ExchangeExecutionService enforces idempotency, Paper MARKET & LIMIT restin
   assert.equal(matched[0].executedPrice, 89000);
   assert.equal(matched[0].feeUsd, Number((89000 * 0.1 * MAKER_FEE_RATE).toFixed(2)));
 
-  // Resting SELL LIMIT above market that expires
+  // Resting SELL LIMIT above market that expires -> EXPIRED
   const expOrder = await execSvc.executeOrder({
     clientOrderId: 'ORD-LIMIT-EXP',
     mode: 'PAPER',
@@ -214,10 +258,10 @@ test('ExchangeExecutionService enforces idempotency, Paper MARKET & LIMIT restin
     limitPrice: 94000,
     expiresInMs: 60_000,
   });
-  assert.equal(expOrder.status, 'NEW');
+  assert.equal(expOrder.status, 'ACKNOWLEDGED');
   const expiredRes = execSvc.matchOpenPaperOrders(90500, expOrder.expiresAt! + 5000);
   assert.equal(expiredRes.length, 1);
-  assert.equal(expiredRes[0].status, 'CANCELED');
+  assert.equal(expiredRes[0].status, 'EXPIRED');
 
   // Marketable BUY LIMIT >= refPrice fills immediately
   const mktLimit = await execSvc.executeOrder({
@@ -233,7 +277,7 @@ test('ExchangeExecutionService enforces idempotency, Paper MARKET & LIMIT restin
   });
   assert.equal(mktLimit.status, 'FILLED');
 
-  // LIVE trading must be REJECTED by default unless ALLOW_LIVE_TRADING=true + credentials + explicit override
+  // LIVE trading must be REJECTED by default
   const prevAllow = process.env.ALLOW_LIVE_TRADING;
   delete process.env.ALLOW_LIVE_TRADING;
   const liveBlocked = await execSvc.executeOrder({
@@ -250,16 +294,162 @@ test('ExchangeExecutionService enforces idempotency, Paper MARKET & LIMIT restin
   assert.ok(liveBlocked.reason?.includes('LIVE'));
   if (prevAllow !== undefined) process.env.ALLOW_LIVE_TRADING = prevAllow;
   repo.close();
+
+  // Mocked Binance Testnet Futures: verifies LIMIT params, SL/TP STOP_MARKET creation, DELETE cancel, and mismatch reconciliation
+  const prevKey = process.env.BINANCE_FUTURES_TESTNET_API_KEY;
+  const prevSec = process.env.BINANCE_FUTURES_TESTNET_API_SECRET;
+  process.env.BINANCE_FUTURES_TESTNET_API_KEY = 'mock_testnet_key';
+  process.env.BINANCE_FUTURES_TESTNET_API_SECRET = 'mock_testnet_secret';
+
+  const recordedCalls: Array<{ url: string; method: string }> = [];
+  const mockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    recordedCalls.push({ url, method });
+
+    if (url.includes('/fapi/v1/exchangeInfo')) {
+      return new Response(
+        JSON.stringify({
+          symbols: [
+            {
+              symbol: 'BTCUSDT',
+              status: 'TRADING',
+              filters: [
+                { filterType: 'PRICE_FILTER', tickSize: '0.10' },
+                { filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001' },
+                { filterType: 'MIN_NOTIONAL', minNotional: '5' },
+              ],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+
+    if (url.includes('/fapi/v1/order') && method === 'POST') {
+      if (url.includes('type=LIMIT')) {
+        return new Response(
+          JSON.stringify({ orderId: 77001, status: 'NEW', executedQty: '0', cumQuote: '0' }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('type=STOP_MARKET')) {
+        return new Response(JSON.stringify({ orderId: 77002, status: 'NEW' }), { status: 200 });
+      }
+      if (url.includes('type=TAKE_PROFIT_MARKET')) {
+        return new Response(JSON.stringify({ orderId: 77003, status: 'NEW' }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ orderId: 77004, status: 'FILLED', executedQty: '0.020', cumQuote: '1800.00' }),
+        { status: 200 },
+      );
+    }
+
+    if (url.includes('/fapi/v1/order') && method === 'DELETE') {
+      return new Response(JSON.stringify({ orderId: 77001, status: 'CANCELED' }), { status: 200 });
+    }
+
+    if (url.includes('/fapi/v2/account')) {
+      return new Response(
+        JSON.stringify({ totalWalletBalance: '10000.00', availableBalance: '9500.00' }),
+        { status: 200 },
+      );
+    }
+    if (url.includes('/fapi/v1/openOrders')) {
+      // Simulate open position without STOP_MARKET on exchange -> must flag UNPROTECTED / DEGRADED!
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    if (url.includes('/fapi/v2/positionRisk')) {
+      return new Response(
+        JSON.stringify([{ symbol: 'BTCUSDT', positionAmt: '0.020' }]),
+        { status: 200 },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 404 });
+  };
+
+  try {
+    const repoMock = new QuantRepository(':memory:');
+    const testExec = new ExchangeExecutionService(repoMock, mockFetch);
+
+    // 1. Testnet LIMIT order must preserve LIMIT type, GTC, quantized price
+    const lmtRes = await testExec.executeOrder({
+      clientOrderId: 'TN-LMT-1',
+      mode: 'TESTNET',
+      venue: 'BINANCE_FUTURES',
+      side: 'BUY',
+      positionSide: 'LONG',
+      orderType: 'LIMIT',
+      qtyBtc: 0.025,
+      referencePrice: 91000,
+      limitPrice: 89500.43,
+    });
+    assert.equal(lmtRes.status, 'ACKNOWLEDGED');
+    assert.equal(lmtRes.exchangeOrderId, '77001');
+    const postLmtCall = recordedCalls.find((c) => c.method === 'POST' && c.url.includes('TN-LMT-1'));
+    assert.ok(postLmtCall?.url.includes('type=LIMIT'));
+    assert.ok(postLmtCall?.url.includes('timeInForce=GTC'));
+    assert.ok(postLmtCall?.url.includes('price=89500.4'));
+
+    // 2. Testnet remote DELETE cancel
+    const cancelRes = await testExec.cancelOrder('TN-LMT-1');
+    assert.equal(cancelRes.ok, true);
+    assert.equal(cancelRes.order?.status, 'CANCELED');
+    assert.ok(recordedCalls.some((c) => c.method === 'DELETE' && c.url.includes('origClientOrderId=TN-LMT-1')));
+
+    // 3. Testnet Futures MARKET fill attaches SL + TP STOP_MARKET/TAKE_PROFIT_MARKET orders
+    const mktRes = await testExec.executeOrder({
+      clientOrderId: 'TN-MKT-1',
+      mode: 'TESTNET',
+      venue: 'BINANCE_FUTURES',
+      side: 'BUY',
+      positionSide: 'LONG',
+      orderType: 'MARKET',
+      qtyBtc: 0.02,
+      referencePrice: 90000,
+      stopLossPrice: 88500,
+      takeProfitPrice: 92500,
+    });
+    assert.equal(mktRes.status, 'FILLED');
+    assert.equal(mktRes.protectionVerified, true);
+    assert.equal(mktRes.protectionSlOrderId, '77002');
+    assert.equal(mktRes.protectionTpOrderId, '77003');
+
+    // 4. Reconciliation detects unprotected Futures position on exchange -> status DEGRADED
+    const recon = await testExec.reconcileWithExchange({
+      config: { ...repoMock.getConfig(), executionMode: 'TESTNET', marketVenue: 'BINANCE_FUTURES' },
+      activePosition: null,
+    });
+    assert.equal(recon.status, 'DEGRADED');
+    assert.equal(recon.consistent, false);
+    assert.equal(recon.protectionStatus?.protected, false);
+    assert.ok(recon.mismatches.length >= 1);
+    repoMock.close();
+  } finally {
+    if (prevKey !== undefined) process.env.BINANCE_FUTURES_TESTNET_API_KEY = prevKey;
+    else delete process.env.BINANCE_FUTURES_TESTNET_API_KEY;
+    if (prevSec !== undefined) process.env.BINANCE_FUTURES_TESTNET_API_SECRET = prevSec;
+    else delete process.env.BINANCE_FUTURES_TESTNET_API_SECRET;
+  }
 });
 
-test('HTTP Server API: 10-dependency /api/health, config clamping, emergency stop, LIMIT/cancel/reconcile & AI fallback', async () => {
-  const { app, repo, marketHub } = createQuantServerApp({ dbPath: ':memory:', startMarketFeeds: false });
+test('HTTP Server API: RBAC/CSRF Auth, CORS Allowlist, Readiness/MarketHealth, Server Risk Gate Bypass Prevention, Paper Order & AI Fallback', async () => {
+  const { app, repo, marketHub } = createQuantServerApp({
+    dbPath: ':memory:',
+    startMarketFeeds: false,
+    sessionSecret: 'test-v3-secret-key',
+  });
   const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
   const port = (server.address() as AddressInfo).port;
-  const requestJson = (urlPath: string, method = 'GET', body?: unknown) =>
-    new Promise<{ status: number; data: any }>((resolve, reject) => {
+  const requestJson = (
+    urlPath: string,
+    method = 'GET',
+    body?: unknown,
+    extraHeaders: Record<string, string> = {},
+  ) =>
+    new Promise<{ status: number; headers: http.IncomingHttpHeaders; data: any }>((resolve, reject) => {
       const payload = body !== undefined ? JSON.stringify(body) : undefined;
       const req = http.request(
         {
@@ -268,22 +458,27 @@ test('HTTP Server API: 10-dependency /api/health, config clamping, emergency sto
           path: urlPath,
           method,
           agent: false,
-          headers: payload
-            ? {
-                'Content-Type': 'application/json',
-                'Content-Length': Buffer.byteLength(payload),
-                Connection: 'close',
-              }
-            : { Connection: 'close' },
+          headers: {
+            ...(payload
+              ? {
+                  'Content-Type': 'application/json',
+                  'Content-Length': Buffer.byteLength(payload).toString(),
+                }
+              : {}),
+            Connection: 'close',
+            ...extraHeaders,
+          },
         },
         (res) => {
           const chunks: Buffer[] = [];
           res.on('data', (c) => chunks.push(Buffer.from(c)));
           res.on('end', () => {
             try {
+              const raw = Buffer.concat(chunks).toString('utf8');
               resolve({
                 status: res.statusCode ?? 0,
-                data: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+                headers: res.headers,
+                data: raw ? JSON.parse(raw) : {},
               });
             } catch (err) {
               reject(err);
@@ -297,11 +492,62 @@ test('HTTP Server API: 10-dependency /api/health, config clamping, emergency sto
     });
 
   try {
+    // 1. Unauthenticated writes MUST return 401 UNAUTHORIZED
+    const unauthCfg = await requestJson('/api/config', 'PUT', { maxLeverage: 2 });
+    assert.equal(unauthCfg.status, 401);
+    const unauthOrder = await requestJson('/api/execution/order', 'POST', {
+      clientOrderId: 'UNAUTH-1',
+      side: 'BUY',
+      positionSide: 'LONG',
+      qtyBtc: 0.01,
+      referencePrice: 92000,
+    });
+    assert.equal(unauthOrder.status, 401);
+
+    // 2. Disallowed external CORS origin MUST be rejected (403)
+    const badOrigin = await requestJson('/api/health', 'GET', undefined, {
+      Origin: 'https://evil-attacker.example.com',
+    });
+    assert.equal(badOrigin.status, 403);
+
+    // 3. Bootstrap operator session + CSRF headers
+    const sessRes = await requestJson('/api/auth/session');
+    assert.equal(sessRes.status, 200);
+    assert.ok(sessRes.data.sessionToken && sessRes.data.csrfToken);
+    const opHeaders = {
+      'X-Session-Token': sessRes.data.sessionToken,
+      'X-CSRF-Token': sessRes.data.csrfToken,
+    };
+
+    // Missing CSRF token MUST still return 401
+    const noCsrfRes = await requestJson('/api/config', 'PUT', { maxLeverage: 2 }, {
+      'X-Session-Token': sessRes.data.sessionToken,
+    });
+    assert.equal(noCsrfRes.status, 401);
+
+    // 4. Readiness & Market Health endpoints
+    const readyRes = await requestJson('/api/ready');
+    assert.equal(readyRes.status, 200);
+    assert.equal(readyRes.data.dbPing, true);
+    assert.equal(readyRes.data.dbIntegrity.ok, true);
+    assert.ok(readyRes.data.schemaVersion >= 3);
+
+    const mHealthRes = await requestJson('/api/market-health');
+    assert.equal(mHealthRes.status, 200);
+    assert.ok(mHealthRes.data.streams);
+    assert.ok('orderbook' in mHealthRes.data.streams);
+
+    const execHealthRes = await requestJson('/api/execution/health');
+    assert.equal(execHealthRes.status, 200);
+    assert.equal(execHealthRes.data.liveStatus, 'LIVE_LOCKED');
+
+    // 5. Health endpoint with 10 dependencies + security headers
     const healthRes = await requestJson('/api/health');
     assert.equal(healthRes.status, 200);
     assert.equal(healthRes.data.ok, true);
     assert.equal(healthRes.data.status, 'HEALTHY');
-    assert.ok(healthRes.data.credentials);
+    assert.ok(healthRes.headers['x-correlation-id']);
+    assert.equal(healthRes.headers['x-content-type-options'], 'nosniff');
     const depKeys = [
       'apiServer',
       'database',
@@ -318,48 +564,101 @@ test('HTTP Server API: 10-dependency /api/health, config clamping, emergency sto
       assert.ok(healthRes.data.dependencies?.[k], `/api/health must include dependency ${k}`);
     }
 
-    // Update config & verify clamping + persistence
-    const cfgRes = await requestJson('/api/config', 'PUT', {
-      marketVenue: 'BINANCE_FUTURES',
-      maxLeverage: 99,
-      riskPerTradePct: 1.5,
-    });
+    // 6. Update config with operator auth & verify clamping + persistence
+    const cfgRes = await requestJson(
+      '/api/config',
+      'PUT',
+      {
+        marketVenue: 'BINANCE_FUTURES',
+        maxLeverage: 99,
+        riskPerTradePct: 1.5,
+      },
+      opHeaders,
+    );
     assert.equal(cfgRes.status, 200);
     assert.equal(cfgRes.data.config.marketVenue, 'BINANCE_FUTURES');
     assert.equal(cfgRes.data.config.maxLeverage, 5, 'Server must clamp excessive leverage <= 5');
 
-    // Emergency Stop toggle
-    const stopRes = await requestJson('/api/risk/emergency-stop', 'POST', { active: true });
-    assert.equal(stopRes.status, 200);
-    assert.equal(stopRes.data.accountState.emergencyStopActive, true);
+    // 7. Server-Side Risk Gate blocks bypass attempt exceeding Spot 1x leverage
+    const excessLevRes = await requestJson(
+      '/api/execution/order',
+      'POST',
+      {
+        clientOrderId: 'HTTP-BYPASS-LEV',
+        mode: 'PAPER',
+        venue: 'BINANCE_SPOT',
+        side: 'BUY',
+        positionSide: 'LONG',
+        qtyBtc: 2.5, // $230k notional > $100k Spot 1x cap!
+        referencePrice: 92000,
+      },
+      opHeaders,
+    );
+    assert.equal(excessLevRes.status, 422);
+    assert.equal(excessLevRes.data.code, 'RISK_REJECTED');
 
-    // Paper Market Execution Order endpoint
-    const ordRes = await requestJson('/api/execution/order', 'POST', {
-      clientOrderId: 'HTTP-PAPER-1',
-      mode: 'PAPER',
-      venue: 'BINANCE_SPOT',
-      side: 'BUY',
-      positionSide: 'LONG',
-      qtyBtc: 0.02,
-      referencePrice: 92000,
-    });
+    // 8. Server-Side Risk Gate blocks orders when Emergency Stop Kill Switch is active
+    const stopOn = await requestJson('/api/risk/emergency-stop', 'POST', { active: true }, opHeaders);
+    assert.equal(stopOn.status, 200);
+    assert.equal(stopOn.data.accountState.emergencyStopActive, true);
+
+    const blockedByKill = await requestJson(
+      '/api/execution/order',
+      'POST',
+      {
+        clientOrderId: 'HTTP-KILL-BLOCK',
+        mode: 'PAPER',
+        venue: 'BINANCE_SPOT',
+        side: 'BUY',
+        positionSide: 'LONG',
+        qtyBtc: 0.02,
+        referencePrice: 92000,
+      },
+      opHeaders,
+    );
+    assert.equal(blockedByKill.status, 422);
+    assert.equal(blockedByKill.data.code, 'RISK_REJECTED');
+
+    // Disarm Kill Switch before placing legitimate orders
+    await requestJson('/api/risk/emergency-stop', 'POST', { active: false }, opHeaders);
+
+    // 9. Paper Market Execution Order endpoint
+    const ordRes = await requestJson(
+      '/api/execution/order',
+      'POST',
+      {
+        clientOrderId: 'HTTP-PAPER-1',
+        mode: 'PAPER',
+        venue: 'BINANCE_SPOT',
+        side: 'BUY',
+        positionSide: 'LONG',
+        qtyBtc: 0.02,
+        referencePrice: 92000,
+      },
+      opHeaders,
+    );
     assert.equal(ordRes.status, 200);
     assert.equal(ordRes.data.order.status, 'FILLED');
 
-    // Resting Paper LIMIT order + Reconcile + Cancel endpoint
-    const lmtRes = await requestJson('/api/execution/order', 'POST', {
-      clientOrderId: 'HTTP-LIMIT-1',
-      mode: 'PAPER',
-      venue: 'BINANCE_SPOT',
-      side: 'BUY',
-      positionSide: 'LONG',
-      orderType: 'LIMIT',
-      qtyBtc: 0.05,
-      referencePrice: 92000,
-      limitPrice: 88000,
-    });
+    // 10. Resting Paper LIMIT order (ACKNOWLEDGED) + Reconcile + Cancel endpoint
+    const lmtRes = await requestJson(
+      '/api/execution/order',
+      'POST',
+      {
+        clientOrderId: 'HTTP-LIMIT-1',
+        mode: 'PAPER',
+        venue: 'BINANCE_SPOT',
+        side: 'BUY',
+        positionSide: 'LONG',
+        orderType: 'LIMIT',
+        qtyBtc: 0.05,
+        referencePrice: 92000,
+        limitPrice: 88000,
+      },
+      opHeaders,
+    );
     assert.equal(lmtRes.status, 200);
-    assert.equal(lmtRes.data.order.status, 'NEW');
+    assert.equal(lmtRes.data.order.status, 'ACKNOWLEDGED');
     assert.equal(lmtRes.data.reconciliation.openLimitOrdersCount, 1);
     assert.equal(lmtRes.data.reconciliation.pendingOrdersMarginUsd, 880);
 
@@ -368,62 +667,208 @@ test('HTTP Server API: 10-dependency /api/health, config clamping, emergency sto
     assert.equal(recRes.data.reconciliation.consistent, true);
     assert.equal(recRes.data.reconciliation.openLimitOrdersCount, 1);
 
-    const cancelRes = await requestJson('/api/execution/cancel', 'POST', {
-      clientOrderId: 'HTTP-LIMIT-1',
-    });
+    const cancelRes = await requestJson(
+      '/api/execution/cancel',
+      'POST',
+      { clientOrderId: 'HTTP-LIMIT-1' },
+      opHeaders,
+    );
     assert.equal(cancelRes.status, 200);
     assert.equal(cancelRes.data.order.status, 'CANCELED');
     assert.equal(cancelRes.data.reconciliation.pendingOrdersMarginUsd, 0);
 
-    // Invalid LIVE order must fail with 422
-    const liveRes = await requestJson('/api/execution/order', 'POST', {
-      clientOrderId: 'HTTP-LIVE-1',
-      mode: 'LIVE',
-      venue: 'BINANCE_SPOT',
-      side: 'BUY',
-      positionSide: 'LONG',
-      qtyBtc: 0.02,
-      referencePrice: 92000,
-    });
+    // 11. Invalid LIVE order must fail with 422
+    const liveRes = await requestJson(
+      '/api/execution/order',
+      'POST',
+      {
+        clientOrderId: 'HTTP-LIVE-1',
+        mode: 'LIVE',
+        venue: 'BINANCE_SPOT',
+        side: 'BUY',
+        positionSide: 'LONG',
+        qtyBtc: 0.02,
+        referencePrice: 92000,
+      },
+      opHeaders,
+    );
     assert.equal(liveRes.status, 422);
 
-    // State retrieval verifies persistence across calls
+    // 12. Bearer AEGIS_API_TOKEN env auth + State retrieval verifies persistence
+    const prevApiToken = process.env.AEGIS_API_TOKEN;
+    process.env.AEGIS_API_TOKEN = 'ci_operator_bearer_token_v3';
+    try {
+      const bearerCfg = await requestJson(
+        '/api/config',
+        'PUT',
+        { riskPerTradePct: 1.25 },
+        { Authorization: 'Bearer ci_operator_bearer_token_v3' },
+      );
+      assert.equal(bearerCfg.status, 200);
+      assert.equal(bearerCfg.data.config.riskPerTradePct, 1.25);
+    } finally {
+      if (prevApiToken !== undefined) process.env.AEGIS_API_TOKEN = prevApiToken;
+      else delete process.env.AEGIS_API_TOKEN;
+    }
+
     const stateRes = await requestJson('/api/state');
-    assert.equal(stateRes.data.accountState.emergencyStopActive, true);
+    assert.equal(stateRes.data.accountState.emergencyStopActive, false);
     assert.equal(stateRes.data.orders.length, 3);
     assert.ok(stateRes.data.reconciliation);
 
-    // Gemini advisory without key returns graceful unavailable payload
+    // 12b. Multi-timeframe & Agent Auto-Trading config persistence + ?interval endpoint query
+    const tfCfgRes = await requestJson(
+      '/api/config',
+      'PUT',
+      {
+        tradingTimeframe: '1h',
+        autoTradeProfile: 'SNIPER_HIGH_WINRATE',
+        enableTrailingStopAfterTp1: false,
+        autoCooldownMinutes: 999,
+        maxDailyAutoTrades: 0,
+      },
+      opHeaders,
+    );
+    assert.equal(tfCfgRes.status, 200);
+    assert.equal(tfCfgRes.data.config.tradingTimeframe, '1h');
+    assert.equal(tfCfgRes.data.config.autoTradeProfile, 'SNIPER_HIGH_WINRATE');
+    assert.equal(tfCfgRes.data.config.enableTrailingStopAfterTp1, false);
+    assert.equal(tfCfgRes.data.config.autoCooldownMinutes, 240, 'Cooldown must clamp to max 240m');
+    assert.equal(tfCfgRes.data.config.maxDailyAutoTrades, 1, 'Daily quota must clamp to min 1');
+
+    const badTfRes = await requestJson(
+      '/api/config',
+      'PUT',
+      { tradingTimeframe: '2w' },
+      opHeaders,
+    );
+    assert.equal(badTfRes.status, 200);
+    assert.equal(badTfRes.data.config.tradingTimeframe, '1h', 'Invalid timeframe must fall back to prior valid value');
+
+    const marketDailyRes = await requestJson('/api/btc-market?venue=BINANCE_SPOT&interval=1d');
+    assert.equal(marketDailyRes.status, 200);
+    assert.equal(marketDailyRes.data.health?.timeframe, '1d');
+
+    // 13. Gemini advisory without key returns graceful unavailable payload
     const prevGem = process.env.GEMINI_API_KEY;
     delete process.env.GEMINI_API_KEY;
-    const aiRes = await requestJson('/api/ai/analyze', 'POST', {
-      price: 92000,
-      venue: 'BINANCE_SPOT',
-      regime: 'Tích lũy Nén Biến động',
-      indicators: {
-        ema21: 91900,
-        ema50: 91500,
-        ema200: 90000,
-        rsi14: 55,
-        adx14: 22,
-        atr14: 350,
-        atrPct: 0.38,
-        spreadBps: 1.2,
-        orderbookImbalance: 0.1,
-        volumeRatio: 1.1,
-        htfSource: 'EXCHANGE_KLINES',
-        h1Bias: 'LONG',
-        h4Bias: 'LONG',
-        d1Bias: 'LONG',
-        volumeProfile: { poc: 91800, vah: 92200, val: 91200, lookbackBars: 96 },
-        fundingRate: null,
+    const aiRes = await requestJson(
+      '/api/ai/analyze',
+      'POST',
+      {
+        price: 92000,
+        venue: 'BINANCE_SPOT',
+        regime: 'Tích lũy Nén Biến động',
+        indicators: {
+          ema21: 91900,
+          ema50: 91500,
+          ema200: 90000,
+          rsi14: 55,
+          adx14: 22,
+          atr14: 350,
+          atrPct: 0.38,
+          spreadBps: 1.2,
+          orderbookImbalance: 0.1,
+          volumeRatio: 1.1,
+          htfSource: 'EXCHANGE_KLINES',
+          h1Bias: 'LONG',
+          h4Bias: 'LONG',
+          d1Bias: 'LONG',
+          volumeProfile: { poc: 91800, vah: 92200, val: 91200, lookbackBars: 96 },
+          fundingRate: null,
+        },
+        councilDirection: 'LONG',
+        councilScore: 72,
       },
-      councilDirection: 'LONG',
-      councilScore: 72,
-    });
+      opHeaders,
+    );
     assert.equal(aiRes.status, 200);
     assert.equal(aiRes.data.advisory.configured, false);
     if (prevGem !== undefined) process.env.GEMINI_API_KEY = prevGem;
+
+    // 14. Multi-Exchange Status & Server-Side Verification (/api/exchanges/status & /api/exchanges/verify)
+    const exStatusRes = await requestJson('/api/exchanges/status?probe=0');
+    assert.equal(exStatusRes.status, 200);
+    assert.equal(exStatusRes.data.ok, true);
+    assert.equal(exStatusRes.data.connectors.length, 6);
+    assert.deepEqual(
+      exStatusRes.data.connectors.map((c: { exchangeId: string }) => c.exchangeId),
+      ['binance', 'bybit', 'okx', 'bitget', 'coinbase', 'kraken'],
+    );
+
+    // Unauthenticated POST /api/exchanges/verify MUST fail with 401
+    const unauthVerify = await requestJson('/api/exchanges/verify', 'POST', { exchangeId: 'bybit' });
+    assert.equal(unauthVerify.status, 401);
+
+    // Invalid exchangeId with operator auth MUST fail with 400
+    const badVerify = await requestJson('/api/exchanges/verify', 'POST', { exchangeId: 'ftx' }, opHeaders);
+    assert.equal(badVerify.status, 400);
+
+    // Persist exchangeId selection in config & guard invalid exchangeId fallback
+    const okxCfgRes = await requestJson('/api/config', 'PUT', { exchangeId: 'okx' }, opHeaders);
+    assert.equal(okxCfgRes.status, 200);
+    assert.equal(okxCfgRes.data.config.exchangeId, 'okx');
+    const badExCfgRes = await requestJson('/api/config', 'PUT', { exchangeId: 'invalid_ex' }, opHeaders);
+    assert.equal(badExCfgRes.status, 200);
+    assert.equal(badExCfgRes.data.config.exchangeId, 'okx');
+
+    // 15. ADAPTIVE_QUANT + dynamicLeverageEnabled config persistence & Reduce-Only exit bypasses Kill Switch
+    const smartCfgRes = await requestJson(
+      '/api/config',
+      'PUT',
+      {
+        sizingMethod: 'ADAPTIVE_QUANT',
+        dynamicLeverageEnabled: false,
+        marketVenue: 'BINANCE_FUTURES',
+        maxLeverage: 3,
+      },
+      opHeaders,
+    );
+    assert.equal(smartCfgRes.status, 200);
+    assert.equal(smartCfgRes.data.config.sizingMethod, 'ADAPTIVE_QUANT');
+    assert.equal(smartCfgRes.data.config.dynamicLeverageEnabled, false);
+
+    // Enable Emergency Kill Switch -> normal entry is blocked, but Reduce-Only TP1/EXIT MUST still execute
+    const killOn = await requestJson('/api/risk/emergency-stop', 'POST', { active: true }, opHeaders);
+    assert.equal(killOn.status, 200);
+
+    const blockedEntry = await requestJson(
+      '/api/execution/order',
+      'POST',
+      {
+        clientOrderId: 'HTTP-ENTRY-BLOCKED',
+        mode: 'PAPER',
+        venue: 'BINANCE_FUTURES',
+        side: 'BUY',
+        positionSide: 'LONG',
+        qtyBtc: 0.02,
+        referencePrice: 92000,
+        orderRole: 'ENTRY',
+      },
+      opHeaders,
+    );
+    assert.equal(blockedEntry.status, 422);
+
+    const reduceExit = await requestJson(
+      '/api/execution/order',
+      'POST',
+      {
+        clientOrderId: 'HTTP-REDUCE-EXIT-1',
+        mode: 'PAPER',
+        venue: 'BINANCE_FUTURES',
+        side: 'SELL',
+        positionSide: 'LONG',
+        qtyBtc: 0.02,
+        referencePrice: 93000,
+        reduceOnly: true,
+        orderRole: 'FINAL_EXIT',
+      },
+      opHeaders,
+    );
+    assert.equal(reduceExit.status, 200);
+    assert.equal(reduceExit.data.order.status, 'FILLED');
+    assert.equal(reduceExit.data.order.reduceOnly, true);
+    assert.equal(reduceExit.data.order.orderRole, 'FINAL_EXIT');
   } finally {
     marketHub.stop();
     server.closeAllConnections?.();
@@ -431,3 +876,138 @@ test('HTTP Server API: 10-dependency /api/health, config clamping, emergency sto
     repo.close();
   }
 });
+
+test('MultiExchangeHub: Deterministic Top-6 Exchange Signers, Secret Non-Exposure, and Mocked Auth Verification', async () => {
+  assert.equal(TOP_EXCHANGES_CATALOG.length, 6);
+
+  // 1. Deterministic HMAC / SHA512 signature checks
+  const bybitSig = signBybitV5({
+    timestampMs: '1700000000000',
+    apiKey: 'bybit_pub',
+    recvWindow: '5000',
+    payload: 'accountType=UNIFIED',
+    apiSecret: 'bybit_sec',
+  });
+  assert.match(bybitSig, /^[0-9a-f]{64}$/);
+  assert.equal(
+    bybitSig,
+    signBybitV5({
+      timestampMs: '1700000000000',
+      apiKey: 'bybit_pub',
+      recvWindow: '5000',
+      payload: 'accountType=UNIFIED',
+      apiSecret: 'bybit_sec',
+    }),
+  );
+
+  const okxSig = signOkxV5({
+    timestampIso: '2026-11-24T12:00:00.000Z',
+    method: 'GET',
+    requestPath: '/api/v5/account/balance',
+    apiSecret: 'okx_sec',
+  });
+  assert.ok(okxSig.endsWith('=') || okxSig.length >= 40);
+
+  const bitgetSig = signBitgetV2({
+    timestampMs: '1700000000000',
+    method: 'GET',
+    requestPath: '/api/v2/spot/account/assets',
+    apiSecret: 'bitget_sec',
+  });
+  assert.ok(bitgetSig.length >= 40);
+
+  const krakenSig = signKrakenPrivate({
+    urlPath: '/0/private/Balance',
+    nonce: '1700000000000000',
+    postData: 'nonce=1700000000000000',
+    apiSecretBase64: Buffer.from('kraken_secret_bytes_123456').toString('base64'),
+  });
+  assert.ok(krakenSig.length >= 60);
+
+  assert.equal(buildCoinbaseCdpOrLegacyHint('cb_key', '-----BEGIN EC PRIVATE KEY-----\nabc').isPemEcdsaKey, true);
+
+  // 2. Mocked MultiExchangeHub verification ensures secrets never leak in output and auth routes work
+  const prevBybitKey = process.env.BYBIT_API_KEY;
+  const prevBybitSec = process.env.BYBIT_API_SECRET;
+  const prevBybitTest = process.env.BYBIT_TESTNET;
+  const prevOkxKey = process.env.OKX_API_KEY;
+  const prevOkxSec = process.env.OKX_API_SECRET;
+  const prevOkxPass = process.env.OKX_PASSPHRASE;
+
+  process.env.BYBIT_API_KEY = 'TEST_BYBIT_KEY_TOPSECRET';
+  process.env.BYBIT_API_SECRET = 'TEST_BYBIT_SECRET_TOPSECRET';
+  process.env.BYBIT_TESTNET = 'true';
+  delete process.env.OKX_API_KEY;
+  delete process.env.OKX_API_SECRET;
+  delete process.env.OKX_PASSPHRASE;
+
+  const mockFetch = async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('/v5/market/tickers')) {
+      return new Response(
+        JSON.stringify({
+          retCode: 0,
+          result: {
+            list: [{ lastPrice: '92500.50', bid1Price: '92500.00', ask1Price: '92501.00', price24hPcnt: '0.021', turnover24h: '125000000' }],
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes('/v5/account/wallet-balance')) {
+      return new Response(
+        JSON.stringify({
+          retCode: 0,
+          result: { list: [{ totalEquity: '25000.00' }] },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes('/api/v5/market/ticker')) {
+      return new Response(
+        JSON.stringify({
+          code: '0',
+          data: [{ last: '92510.00', bidPx: '92509.00', askPx: '92511.00', open24h: '91000.00', volCcy24h: '98000000' }],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 404 });
+  };
+
+  try {
+    const hub = new MultiExchangeHub(mockFetch);
+    const statuses = hub.getConnectorStatuses();
+    const bybitStatus = statuses.find((s) => s.exchangeId === 'bybit')!;
+    assert.equal(bybitStatus.authStatus, 'READY_TESTNET');
+    // Must NEVER expose raw secret or apiKey in status serialization
+    const serializedStatus = JSON.stringify(statuses);
+    assert.equal(serializedStatus.includes('TEST_BYBIT_KEY_TOPSECRET'), false);
+    assert.equal(serializedStatus.includes('TEST_BYBIT_SECRET_TOPSECRET'), false);
+
+    const verifiedBybit = await hub.verifyExchangeConnection('bybit');
+    assert.equal(verifiedBybit.publicFeedOk, true);
+    assert.equal(verifiedBybit.publicPrice, 92500.5);
+    assert.equal(verifiedBybit.authAttempted, true);
+    assert.equal(verifiedBybit.authVerified, true);
+    assert.equal(verifiedBybit.environment, 'TESTNET');
+    assert.ok(verifiedBybit.accountSummary?.includes('25000.00'));
+    assert.equal(JSON.stringify(verifiedBybit).includes('TEST_BYBIT_SECRET_TOPSECRET'), false);
+
+    const unconfiguredOkx = await hub.verifyExchangeConnection('okx');
+    assert.equal(unconfiguredOkx.publicFeedOk, true);
+    assert.equal(unconfiguredOkx.authAttempted, false);
+    assert.equal(unconfiguredOkx.environment, 'PUBLIC_ONLY');
+  } finally {
+    if (prevBybitKey !== undefined) process.env.BYBIT_API_KEY = prevBybitKey;
+    else delete process.env.BYBIT_API_KEY;
+    if (prevBybitSec !== undefined) process.env.BYBIT_API_SECRET = prevBybitSec;
+    else delete process.env.BYBIT_API_SECRET;
+    if (prevBybitTest !== undefined) process.env.BYBIT_TESTNET = prevBybitTest;
+    else delete process.env.BYBIT_TESTNET;
+    if (prevOkxKey !== undefined) process.env.OKX_API_KEY = prevOkxKey;
+    if (prevOkxSec !== undefined) process.env.OKX_API_SECRET = prevOkxSec;
+    if (prevOkxPass !== undefined) process.env.OKX_PASSPHRASE = prevOkxPass;
+  }
+});
+

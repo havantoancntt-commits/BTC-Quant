@@ -51,12 +51,37 @@ export class QuantRepository {
 
     this.db = new DatabaseSync(resolvedPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.initSchema();
+    this.runMigrations();
     this.ensureDefaults();
+  }
+
+  private withTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT;');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback errors if not in transaction
+      }
+      throw err;
+    }
   }
 
   private initSchema(): void {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS kv_store (
         key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL,
@@ -88,6 +113,7 @@ export class QuantRepository {
       CREATE TABLE IF NOT EXISTS execution_orders (
         client_order_id TEXT PRIMARY KEY,
         exchange_order_id TEXT,
+        correlation_id TEXT,
         mode TEXT NOT NULL,
         venue TEXT NOT NULL,
         side TEXT NOT NULL,
@@ -101,6 +127,12 @@ export class QuantRepository {
         status TEXT NOT NULL,
         fee_usd REAL NOT NULL,
         reason TEXT,
+        protection_sl_order_id TEXT,
+        protection_tp_order_id TEXT,
+        protection_verified INTEGER,
+        retry_count INTEGER,
+        reduce_only INTEGER,
+        order_role TEXT,
         expires_at INTEGER,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
@@ -120,11 +152,23 @@ export class QuantRepository {
         message TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+
+      CREATE INDEX IF NOT EXISTS idx_closed_trades_closed_at ON closed_trades(closed_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_execution_orders_status_created ON execution_orders(status, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_risk_events_created_at ON risk_events(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_system_logs_created_at ON system_logs(created_at DESC);
     `);
 
     for (const ddl of [
       'ALTER TABLE execution_orders ADD COLUMN limit_price REAL',
       'ALTER TABLE execution_orders ADD COLUMN expires_at INTEGER',
+      'ALTER TABLE execution_orders ADD COLUMN correlation_id TEXT',
+      'ALTER TABLE execution_orders ADD COLUMN protection_sl_order_id TEXT',
+      'ALTER TABLE execution_orders ADD COLUMN protection_tp_order_id TEXT',
+      'ALTER TABLE execution_orders ADD COLUMN protection_verified INTEGER',
+      'ALTER TABLE execution_orders ADD COLUMN retry_count INTEGER',
+      'ALTER TABLE execution_orders ADD COLUMN reduce_only INTEGER',
+      'ALTER TABLE execution_orders ADD COLUMN order_role TEXT',
     ]) {
       try {
         this.db.exec(ddl);
@@ -132,6 +176,58 @@ export class QuantRepository {
         // Column already exists
       }
     }
+  }
+
+  private runMigrations(): void {
+    const migrations: Array<{ version: number; name: string }> = [
+      { version: 1, name: 'initial_quant_schema' },
+      { version: 2, name: 'v2_limit_order_columns' },
+      { version: 3, name: 'v3_indexes_protection_and_migrations' },
+      { version: 4, name: 'v4_reduce_only_and_order_role' },
+    ];
+    const check = this.db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?');
+    const insert = this.db.prepare(
+      'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
+    );
+    const now = Date.now();
+    for (const m of migrations) {
+      if (!check.get(m.version)) {
+        insert.run(m.version, m.name, now);
+      }
+    }
+  }
+
+  public getSchemaVersion(): number {
+    const row = this.db.prepare('SELECT MAX(version) AS max_ver FROM schema_migrations').get() as
+      | { max_ver?: number }
+      | undefined;
+    return Number(row?.max_ver ?? 0);
+  }
+
+  public runIntegrityCheck(): { ok: boolean; result: string } {
+    try {
+      const row = this.db.prepare('PRAGMA quick_check').get() as
+        | { quick_check?: string }
+        | undefined;
+      const result = String(row?.quick_check ?? 'unknown');
+      return { ok: result.toLowerCase() === 'ok', result };
+    } catch (err) {
+      return {
+        ok: false,
+        result: err instanceof Error ? err.message : 'integrity_check_failed',
+      };
+    }
+  }
+
+  public backupTo(destinationPath: string): { ok: boolean; path: string } {
+    const dir = path.dirname(destinationPath);
+    fs.mkdirSync(dir, { recursive: true });
+    if (fs.existsSync(destinationPath)) {
+      fs.unlinkSync(destinationPath);
+    }
+    const escaped = destinationPath.replace(/'/g, "''");
+    this.db.exec(`VACUUM INTO '${escaped}';`);
+    return { ok: true, path: destinationPath };
   }
 
   public ping(): boolean {
@@ -275,25 +371,34 @@ export class QuantRepository {
   public saveOrder(order: ExecutionOrderRecord): void {
     const stmt = this.db.prepare(`
       INSERT INTO execution_orders (
-        client_order_id, exchange_order_id, mode, venue, side, position_side,
+        client_order_id, exchange_order_id, correlation_id, mode, venue, side, position_side,
         order_type, requested_qty_btc, executed_qty_btc, requested_price,
-        limit_price, executed_price, status, fee_usd, reason, expires_at,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        limit_price, executed_price, status, fee_usd, reason,
+        protection_sl_order_id, protection_tp_order_id, protection_verified, retry_count,
+        reduce_only, order_role, expires_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(client_order_id) DO UPDATE SET
         exchange_order_id = excluded.exchange_order_id,
+        correlation_id = excluded.correlation_id,
         executed_qty_btc = excluded.executed_qty_btc,
         limit_price = excluded.limit_price,
         executed_price = excluded.executed_price,
         status = excluded.status,
         fee_usd = excluded.fee_usd,
         reason = excluded.reason,
+        protection_sl_order_id = excluded.protection_sl_order_id,
+        protection_tp_order_id = excluded.protection_tp_order_id,
+        protection_verified = excluded.protection_verified,
+        retry_count = excluded.retry_count,
+        reduce_only = excluded.reduce_only,
+        order_role = excluded.order_role,
         expires_at = excluded.expires_at,
         updated_at = excluded.updated_at
     `);
     stmt.run(
       order.clientOrderId,
       order.exchangeOrderId,
+      order.correlationId ?? null,
       order.mode,
       order.venue,
       order.side,
@@ -307,6 +412,12 @@ export class QuantRepository {
       order.status,
       order.feeUsd,
       order.reason ? redactSensitiveText(order.reason) : null,
+      order.protectionSlOrderId ?? null,
+      order.protectionTpOrderId ?? null,
+      order.protectionVerified === undefined ? null : order.protectionVerified ? 1 : 0,
+      order.retryCount ?? 0,
+      order.reduceOnly ? 1 : 0,
+      order.orderRole ?? 'ENTRY',
       order.expiresAt ?? null,
       order.createdAt,
       order.updatedAt,
@@ -332,7 +443,7 @@ export class QuantRepository {
 
   public getOpenLimitOrders(): ExecutionOrderRecord[] {
     const stmt = this.db.prepare(
-      "SELECT * FROM execution_orders WHERE status IN ('NEW', 'PARTIALLY_FILLED') ORDER BY created_at ASC",
+      "SELECT * FROM execution_orders WHERE status IN ('NEW', 'ACKNOWLEDGED', 'SUBMITTED', 'PARTIALLY_FILLED', 'CANCEL_PENDING') ORDER BY created_at ASC",
     );
     const rows = stmt.all() as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapOrderRow(r));
@@ -342,6 +453,7 @@ export class QuantRepository {
     return {
       clientOrderId: String(r.client_order_id),
       exchangeOrderId: r.exchange_order_id ? String(r.exchange_order_id) : null,
+      correlationId: r.correlation_id ? String(r.correlation_id) : null,
       mode: r.mode as ExecutionOrderRecord['mode'],
       venue: r.venue as ExecutionOrderRecord['venue'],
       side: r.side === 'SELL' ? 'SELL' : 'BUY',
@@ -357,6 +469,19 @@ export class QuantRepository {
       status: r.status as ExecutionOrderRecord['status'],
       feeUsd: Number(r.fee_usd),
       reason: r.reason ? String(r.reason) : null,
+      protectionSlOrderId: r.protection_sl_order_id ? String(r.protection_sl_order_id) : null,
+      protectionTpOrderId: r.protection_tp_order_id ? String(r.protection_tp_order_id) : null,
+      protectionVerified:
+        r.protection_verified !== null && r.protection_verified !== undefined
+          ? Number(r.protection_verified) === 1
+          : undefined,
+      retryCount:
+        r.retry_count !== null && r.retry_count !== undefined ? Number(r.retry_count) : 0,
+      reduceOnly: Number(r.reduce_only ?? 0) === 1,
+      orderRole:
+        r.order_role === 'TP1_PARTIAL' || r.order_role === 'FINAL_EXIT'
+          ? r.order_role
+          : 'ENTRY',
       expiresAt:
         r.expires_at !== null && r.expires_at !== undefined ? Number(r.expires_at) : null,
       createdAt: Number(r.created_at),
@@ -411,10 +536,12 @@ export class QuantRepository {
     const cfg = this.getConfig();
     const cap = initialCapital && initialCapital > 0 ? initialCapital : cfg.initialCapital;
     const freshAccount = createInitialRiskAccountState(cap);
-    this.db.exec('DELETE FROM closed_trades; DELETE FROM execution_orders; DELETE FROM risk_events;');
-    this.saveActivePosition(null);
-    this.saveAccountState(freshAccount);
-    this.log('INFO', 'SESSION', `Reset simulated/paper session capital to $${cap}`);
+    this.withTransaction(() => {
+      this.db.exec('DELETE FROM closed_trades; DELETE FROM execution_orders; DELETE FROM risk_events;');
+      this.saveActivePosition(null);
+      this.saveAccountState(freshAccount);
+      this.log('INFO', 'SESSION', `Reset simulated/paper session capital to $${cap}`);
+    });
     return this.getFullSnapshot();
   }
 

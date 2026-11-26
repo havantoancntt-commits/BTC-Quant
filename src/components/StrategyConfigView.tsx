@@ -1,17 +1,27 @@
-import { Lock, OctagonAlert, RefreshCw, RotateCcw } from 'lucide-react';
+import { Clock, Cpu, Lock, OctagonAlert, RefreshCw, RotateCcw } from 'lucide-react';
+import { getTimeframeMeta, TIMEFRAME_META } from '../engine/indicators';
 import {
   DEFAULT_STRATEGY_CONFIG,
   normalizeAgentWeights,
+  resolveEffectiveAutoStrategy,
   STRATEGY_PRESETS,
 } from '../engine/multiAgentEngine';
 import type {
+  AutoEntryMode,
+  AutoTradeProfile,
+  ExchangeConnectorStatus,
+  ExchangeId,
+  ExchangeVerificationResult,
   ExecutionMode,
   HealthDependencyEntry,
   MarketVenue,
   PaperReconciliationReport,
   RiskAccountState,
+  SetupGrade,
   StrategyConfig,
+  TimeframeKey,
 } from '../engine/types';
+import { ExchangeConnectivityHub } from './ExchangeConnectivityHub';
 
 export interface CredentialsStatus {
   testnetSpotConfigured: boolean;
@@ -31,11 +41,23 @@ export interface SystemLogItem {
 
 interface StrategyConfigViewProps {
   config: StrategyConfig;
-  onUpdateConfig: (next: StrategyConfig) => void;
+  onUpdateConfig: (next: StrategyConfig | ((prev: StrategyConfig) => StrategyConfig)) => void;
   accountState: RiskAccountState;
   credentials: CredentialsStatus | null;
+  exchangeConnectors: ExchangeConnectorStatus[];
+  consensusMedianPrice: number | null;
+  maxDispersionBps: number | null;
+  exchangesProbedAt: number | null;
+  loadingExchanges: boolean;
+  verifyingExchangeId: ExchangeId | null;
+  lastExchangeVerification: ExchangeVerificationResult | null;
+  onSelectExecutionMode: (mode: ExecutionMode) => void;
+  onSelectExchangeFeed: (exchangeId: ExchangeId) => void;
+  onRefreshAllExchanges: () => void;
+  onVerifyExchange: (exchangeId: ExchangeId) => void;
   healthDependencies?: Record<string, HealthDependencyEntry> | null;
   reconciliation?: PaperReconciliationReport | null;
+  schemaVersion?: number | null;
   systemLogs: SystemLogItem[];
   onToggleEmergencyStop: () => void;
   onResetSession: () => void;
@@ -46,31 +68,113 @@ export function StrategyConfigView({
   onUpdateConfig,
   accountState,
   credentials,
+  exchangeConnectors,
+  consensusMedianPrice,
+  maxDispersionBps,
+  exchangesProbedAt,
+  loadingExchanges,
+  verifyingExchangeId,
+  lastExchangeVerification,
+  onSelectExecutionMode,
+  onSelectExchangeFeed,
+  onRefreshAllExchanges,
+  onVerifyExchange,
   healthDependencies,
   reconciliation,
+  schemaVersion,
   systemLogs,
   onToggleEmergencyStop,
   onResetSession,
 }: StrategyConfigViewProps) {
   const updateField = <K extends keyof StrategyConfig>(key: K, val: StrategyConfig[K]) => {
-    onUpdateConfig({ ...config, [key]: val });
+    onUpdateConfig((prev) => ({ ...prev, [key]: val }));
   };
 
   const updateWeight = (
     agent: keyof StrategyConfig['agentWeights'],
     val: number,
   ) => {
-    onUpdateConfig({
-      ...config,
+    onUpdateConfig((prev) => ({
+      ...prev,
       agentWeights: {
-        ...config.agentWeights,
+        ...prev.agentWeights,
         [agent]: val,
       },
-    });
+    }));
   };
 
   const normalizedShares = normalizeAgentWeights(config.agentWeights);
   const effectiveMaxLev = config.marketVenue === 'BINANCE_SPOT' ? 1 : config.maxLeverage;
+  const currentTf: TimeframeKey = config.tradingTimeframe ?? '15m';
+  const tfMeta = getTimeframeMeta(currentTf);
+  const effectiveAuto = resolveEffectiveAutoStrategy(config);
+
+  const TIMEFRAME_GROUPS: Array<{
+    groupLabel: string;
+    subtitle: string;
+    keys: TimeframeKey[];
+  }> = [
+    { groupLabel: 'Khung Phút', subtitle: 'Scalping & Intraday', keys: ['1m', '5m', '15m', '30m'] },
+    { groupLabel: 'Khung Giờ', subtitle: 'Swing Ngắn – Trung hạn', keys: ['1h', '4h'] },
+    { groupLabel: 'Khung Ngày', subtitle: 'Macro Position', keys: ['1d'] },
+  ];
+
+  const AUTO_PROFILES: Array<{
+    id: AutoTradeProfile;
+    name: string;
+    detail: string;
+  }> = [
+    {
+      id: 'TIMEFRAME_ADAPTIVE',
+      name: 'Thích ứng Đa Khung',
+      detail: 'Tự điều chỉnh R:R, SL ATR và ngưỡng điểm theo từng khung Phút/Giờ/Ngày.',
+    },
+    {
+      id: 'SNIPER_HIGH_WINRATE',
+      name: 'Sniper Tỷ lệ Thắng Cao',
+      detail: 'Tăng +4đ đồng thuận, giữ TP thực tế hơn và siết bộ lọc nhiễu.',
+    },
+    {
+      id: 'MOMENTUM_FOLLOW',
+      name: 'Momentum Bứt phá',
+      detail: 'Nới SL/Trailing ATR rộng hơn để giữ sóng lớn trên khung xu hướng.',
+    },
+  ];
+
+  const AUTO_ENTRY_MODES: Array<{
+    id: AutoEntryMode;
+    name: string;
+    detail: string;
+  }> = [
+    {
+      id: 'ADAPTIVE_HYBRID',
+      name: 'Lai Thông minh (Hybrid)',
+      detail: 'Khớp Market tại vùng giá trị hoặc Squeeze; tự chuyển Pullback Maker Limit khi giá giãn.',
+    },
+    {
+      id: 'PULLBACK_LIMIT',
+      name: 'Săn Pullback Maker (0.02%)',
+      detail: 'Luôn kê Limit tại EMA21/POC/FVG để hưởng phí Maker 0.02% và 0% trượt giá.',
+    },
+    {
+      id: 'MARKET_IMMEDIATE',
+      name: 'Khớp Market Ngay',
+      detail: 'Thực thi tức thì bằng Market ngay khi Hội đồng đạt chuẩn đồng thuận.',
+    },
+  ];
+
+  const AUTO_MIN_GRADES: Array<{
+    id: SetupGrade;
+    name: string;
+    detail: string;
+  }> = [
+    { id: 'S+', name: 'Hạng S+ (≥86đ)', detail: 'Kèo tinh hoa hiếm' },
+    { id: 'A', name: 'Hạng A (≥78đ)', detail: 'Kèo chất lượng cao' },
+    { id: 'B', name: 'Hạng B (≥70đ)', detail: 'Chuẩn cân bằng Quỹ' },
+  ];
+
+  const activeEntryMode: AutoEntryMode = config.autoEntryMode ?? 'ADAPTIVE_HYBRID';
+  const activeMinGrade: SetupGrade = config.autoMinSetupGrade ?? 'B';
 
   return (
     <div className="max-w-5xl mx-auto px-6 py-8 space-y-7">
@@ -87,7 +191,7 @@ export function StrategyConfigView({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap sm:flex-nowrap shrink-0 items-center gap-2">
           <button
             type="button"
             onClick={onToggleEmergencyStop}
@@ -131,7 +235,7 @@ export function StrategyConfigView({
             <button
               key={preset.id}
               type="button"
-              onClick={() => onUpdateConfig({ ...config, ...preset.config })}
+              onClick={() => onUpdateConfig((prev) => ({ ...prev, ...preset.config }))}
               className={`text-left px-4 py-3 rounded-xl border transition-colors cursor-pointer ${
                 isMatched
                   ? 'bg-amber-500/12 border-amber-400/60'
@@ -147,6 +251,271 @@ export function StrategyConfigView({
         })}
       </div>
 
+      {/* Flagship Multi-Exchange API & Live vs Paper Switcher */}
+      <ExchangeConnectivityHub
+        executionMode={config.executionMode}
+        activeExchangeId={config.exchangeId ?? 'binance'}
+        connectors={exchangeConnectors}
+        consensusMedianPrice={consensusMedianPrice}
+        maxDispersionBps={maxDispersionBps}
+        probedAt={exchangesProbedAt}
+        loadingQuotes={loadingExchanges}
+        verifyingExchangeId={verifyingExchangeId}
+        lastVerification={lastExchangeVerification}
+        liveTradingAllowedByEnv={Boolean(credentials?.liveTradingAllowedByEnv)}
+        onSelectExecutionMode={onSelectExecutionMode}
+        onSelectExchangeFeed={onSelectExchangeFeed}
+        onRefreshAllQuotes={onRefreshAllExchanges}
+        onVerifyExchange={onVerifyExchange}
+      />
+
+      {/* Timeframe (Phút / Giờ / Ngày) & Agent Auto-Trading Controls */}
+      <div
+        data-testid="timeframe-autobot-panel"
+        className="bg-[#0C121E] border border-white/10 rounded-xl p-6 space-y-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-3">
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 text-amber-400" aria-hidden="true" />
+            <h2 className="font-display text-base font-semibold text-slate-100">
+              Khung Thời Gian Giao Dịch (Phút · Giờ · Ngày) &amp; Tự Động Hóa Agent
+            </h2>
+          </div>
+          <span
+            data-testid="active-tf-summary"
+            className="text-xs font-mono text-amber-300 tabular-nums"
+          >
+            {tfMeta.shortLabel} ({tfMeta.groupLabel}) · {tfMeta.recommendedStyle}
+          </span>
+        </div>
+
+        {/* Grouped Timeframe Selector */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {TIMEFRAME_GROUPS.map((grp) => (
+            <div
+              key={grp.groupLabel}
+              className="p-3.5 rounded-lg bg-[#070B12] border border-white/8 space-y-2.5"
+            >
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-200">{grp.groupLabel}</span>
+                <span className="text-[11px] text-slate-400">{grp.subtitle}</span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-2 gap-2">
+                {grp.keys.map((tfKey) => {
+                  const meta = TIMEFRAME_META[tfKey];
+                  const active = currentTf === tfKey;
+                  return (
+                    <button
+                      key={tfKey}
+                      type="button"
+                      data-testid={`cfg-tf-${tfKey}`}
+                      aria-pressed={active}
+                      onClick={() => updateField('tradingTimeframe', tfKey)}
+                      className={`px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-amber-500 text-slate-950 border-amber-400 font-semibold'
+                          : 'bg-[#0C121E] text-slate-200 border-white/10 hover:border-amber-400/50'
+                      }`}
+                    >
+                      <span className="font-mono text-xs font-bold block">{meta.key}</span>
+                      <span
+                        className={`text-[10px] block ${
+                          active ? 'text-slate-900' : 'text-slate-400'
+                        }`}
+                      >
+                        {meta.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Auto-Trade Profile */}
+        <div className="space-y-2.5">
+          <div className="flex items-center gap-2 text-xs font-medium text-slate-300">
+            <Cpu className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
+            <span>Hồ sơ Chiến lược Auto-Bot (8-Agent Execution Profile)</span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {AUTO_PROFILES.map((prof) => {
+              const selected = (config.autoTradeProfile ?? 'TIMEFRAME_ADAPTIVE') === prof.id;
+              return (
+                <button
+                  key={prof.id}
+                  type="button"
+                  data-testid={`cfg-profile-${prof.id}`}
+                  aria-pressed={selected}
+                  onClick={() => updateField('autoTradeProfile', prof.id)}
+                  className={`p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+                    selected
+                      ? 'bg-sky-500/12 border-sky-400/60 text-slate-100'
+                      : 'bg-[#070B12] border-white/10 text-slate-300 hover:border-white/25'
+                  }`}
+                >
+                  <span className="text-xs font-semibold block">{prof.name}</span>
+                  <span className="text-[11px] text-slate-400 mt-1 block leading-snug">
+                    {prof.detail}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Auto-Entry Execution Architecture & Setup Grade Gate */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-1">
+          <div className="lg:col-span-8 space-y-2">
+            <span className="text-xs font-medium text-slate-300 block">
+              Cơ chế Vào lệnh Tự động (Smart Order Routing)
+            </span>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {AUTO_ENTRY_MODES.map((m) => {
+                const selected = activeEntryMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    data-testid={`cfg-entry-mode-${m.id}`}
+                    aria-pressed={selected}
+                    onClick={() => updateField('autoEntryMode', m.id)}
+                    className={`p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+                      selected
+                        ? 'bg-emerald-500/12 border-emerald-400/60 text-slate-100'
+                        : 'bg-[#070B12] border-white/10 text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    <span className="text-xs font-semibold block">{m.name}</span>
+                    <span className="text-[11px] text-slate-400 mt-1 block leading-snug">
+                      {m.detail}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="lg:col-span-4 space-y-2">
+            <span className="text-xs font-medium text-slate-300 block">
+              Ngưỡng Hạng Kèo Tối thiểu (Auto Gate)
+            </span>
+            <div className="grid grid-cols-3 lg:grid-cols-1 gap-2">
+              {AUTO_MIN_GRADES.map((g) => {
+                const selected = activeMinGrade === g.id;
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    data-testid={`cfg-min-grade-${g.id}`}
+                    aria-pressed={selected}
+                    onClick={() => updateField('autoMinSetupGrade', g.id)}
+                    className={`px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer flex flex-col lg:flex-row lg:items-center lg:justify-between gap-0.5 ${
+                      selected
+                        ? 'bg-amber-500/15 border-amber-400/60 text-amber-200'
+                        : 'bg-[#070B12] border-white/10 text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    <span className="text-xs font-mono font-semibold">{g.name}</span>
+                    <span className="text-[10px] text-slate-400">{g.detail}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Auto-Trading Frequency & Cooldown Controls */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-1">
+          <div>
+            <label
+              htmlFor="cfg-auto-cooldown"
+              className="flex items-center justify-between text-xs font-medium text-slate-300 mb-2"
+            >
+              <span>Giãn cách Giữa 2 Lệnh Auto (Auto Cooldown)</span>
+              <span className="font-mono tabular-nums text-amber-400">
+                {config.autoCooldownMinutes ?? 5} phút
+              </span>
+            </label>
+            <input
+              id="cfg-auto-cooldown"
+              type="range"
+              min={0}
+              max={120}
+              step={1}
+              value={config.autoCooldownMinutes ?? 5}
+              onChange={(e) => updateField('autoCooldownMinutes', Number(e.target.value))}
+              className="w-full accent-amber-500 cursor-pointer"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="cfg-max-daily-auto"
+              className="flex items-center justify-between text-xs font-medium text-slate-300 mb-2"
+            >
+              <span>Giới hạn Lệnh Auto / Ngày (UTC)</span>
+              <span className="font-mono tabular-nums text-amber-400">
+                {accountState.autoTradesToday ?? 0} / {config.maxDailyAutoTrades ?? 8} lệnh
+              </span>
+            </label>
+            <input
+              id="cfg-max-daily-auto"
+              type="range"
+              min={1}
+              max={30}
+              step={1}
+              value={config.maxDailyAutoTrades ?? 8}
+              onChange={(e) => updateField('maxDailyAutoTrades', Number(e.target.value))}
+              className="w-full accent-amber-500 cursor-pointer"
+            />
+          </div>
+        </div>
+
+        {/* Live Adapted Threshold Readout */}
+        <div
+          data-testid="effective-auto-readout"
+          className="p-3.5 rounded-lg bg-[#070B12] border border-white/8 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs font-mono tabular-nums"
+        >
+          <div>
+            <span className="font-sans text-[11px] text-slate-400 block">Ngưỡng Hiệu dụng</span>
+            <span className="text-amber-300 font-semibold">{effectiveAuto.effectiveMinConsensus}/100</span>
+          </div>
+          <div>
+            <span className="font-sans text-[11px] text-slate-400 block">Biên R:R Hiệu dụng</span>
+            <span className="text-emerald-400 font-semibold">1 : {effectiveAuto.effectiveMinRr}</span>
+          </div>
+          <div>
+            <span className="font-sans text-[11px] text-slate-400 block">Hệ số SL / Trail</span>
+            <span className="text-sky-300 font-semibold">
+              {effectiveAuto.slAtrMult}x / {effectiveAuto.trailingAtrMult}x ATR
+            </span>
+          </div>
+          <div>
+            <span className="font-sans text-[11px] text-slate-400 block">Trần Biến động ATR</span>
+            <span className="text-slate-200 font-semibold">≤ {effectiveAuto.maxAtrPct}%</span>
+          </div>
+          <div>
+            <span className="font-sans text-[11px] text-slate-400 block">Vào lệnh &amp; Hạng</span>
+            <span className="text-emerald-300 font-semibold">
+              {activeEntryMode === 'PULLBACK_LIMIT'
+                ? 'Pullback LMT'
+                : activeEntryMode === 'MARKET_IMMEDIATE'
+                  ? 'Market Ngay'
+                  : 'Hybrid Smart'}{' '}
+              · ≥{activeMinGrade}
+            </span>
+          </div>
+          <div>
+            <span className="font-sans text-[11px] text-slate-400 block">Chế độ Auto-Bot</span>
+            <span className={config.autoExecute ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
+              {config.autoExecute ? 'ĐANG BẬT' : 'ĐANG TẮT'}
+            </span>
+          </div>
+        </div>
+      </div>
+
       {/* Venue & Execution Mode */}
       <div className="bg-[#0C121E] border border-white/10 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-3">
@@ -154,7 +523,13 @@ export function StrategyConfigView({
             Nguồn Dữ liệu Sàn (Spot / Futures) &amp; Chế độ Khớp lệnh
           </h2>
           <span className="text-xs font-mono text-slate-400">
-            Đòn bẩy hiệu dụng: {effectiveMaxLev}x ({config.marketVenue === 'BINANCE_SPOT' ? 'Spot khóa 1x' : 'USDⓈ-M Futures'})
+            Đòn bẩy hiệu dụng: {effectiveMaxLev}x (
+            {config.marketVenue === 'BINANCE_SPOT'
+              ? 'Spot khóa 1x'
+              : (config.dynamicLeverageEnabled ?? true)
+                ? 'USDⓈ-M Tự thích ứng ≤ trần'
+                : 'USDⓈ-M Cố định'}
+            )
           </span>
         </div>
 
@@ -183,13 +558,13 @@ export function StrategyConfigView({
               id="cfg-exec-mode"
               data-testid="config-exec-mode-select"
               value={config.executionMode}
-              onChange={(e) => updateField('executionMode', e.target.value as ExecutionMode)}
+              onChange={(e) => onSelectExecutionMode(e.target.value as ExecutionMode)}
               className="w-full bg-[#070B12] border border-white/12 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-amber-400 cursor-pointer"
             >
               <option value="SIMULATION">SIMULATION (Mô phỏng cục bộ)</option>
               <option value="PAPER">PAPER (Giá sàn thực · Sổ lệnh giả lập)</option>
               <option value="TESTNET">TESTNET (Binance Testnet API đã ký HMAC)</option>
-              <option value="LIVE" disabled={!credentials?.liveTradingAllowedByEnv}>
+              <option value="LIVE">
                 LIVE (Khóa an toàn mặc định {credentials?.liveTradingAllowedByEnv ? '· Đã mở Env' : '· Disabled'})
               </option>
             </select>
@@ -197,21 +572,41 @@ export function StrategyConfigView({
 
           <div>
             <label htmlFor="cfg-sizing" className="text-xs font-medium text-slate-300 block mb-2">
-              Phương pháp Tính Cỡ Lệnh
+              Phương pháp Tính Cỡ Lệnh (Position Sizing)
             </label>
             <select
               id="cfg-sizing"
+              data-testid="config-sizing-select"
               value={config.sizingMethod}
               onChange={(e) =>
                 updateField('sizingMethod', e.target.value as StrategyConfig['sizingMethod'])
               }
               className="w-full bg-[#070B12] border border-white/12 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-amber-400 cursor-pointer"
             >
+              <option value="ADAPTIVE_QUANT">ADAPTIVE_QUANT (Vol + ER + DD Throttle)</option>
               <option value="FIXED_FRACTIONAL">FIXED_FRACTIONAL (Chuẩn bảo toàn vốn)</option>
               <option value="HALF_KELLY">HALF_KELLY (Có trần cap Risk %)</option>
             </select>
           </div>
         </div>
+
+        <label className="flex items-start gap-2.5 text-xs text-slate-300 cursor-pointer select-none p-3 rounded-lg bg-[#070B12] border border-white/8">
+          <input
+            type="checkbox"
+            data-testid="cfg-dynamic-lev-toggle"
+            checked={config.dynamicLeverageEnabled !== false}
+            onChange={(e) => updateField('dynamicLeverageEnabled', e.target.checked)}
+            className="mt-0.5 rounded border-white/20 bg-[#070B12] text-amber-500 accent-amber-500"
+          />
+          <span>
+            <strong className="text-slate-100 block">
+              Đòn bẩy Động Thông minh theo Stop-Loss &amp; Chế độ Thị trường (Dynamic Isolated Leverage)
+            </strong>
+            <span className="text-[11px] text-slate-400 block mt-0.5">
+              Trên Futures, tự động phân tầng đòn bẩy theo bước 0.5x sao cho giá thanh lý luôn cách xa Stop-Loss ít nhất 2.2x khoảng dừng lỗ và tự hạ trần đòn bẩy khi thị trường nén/đảo chiều. Spot luôn giữ 1x.
+            </span>
+          </span>
+        </label>
 
         {/* Credentials Status Read-Only Telemetry (Zero Secret Exposure) */}
         <div className="p-3 rounded-lg bg-[#070B12] border border-white/8 flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono">
@@ -230,8 +625,11 @@ export function StrategyConfigView({
               Gemini AI: {credentials?.geminiConfigured ? 'READY' : 'OPTIONAL/OFF'}
             </span>
             <span className={credentials?.liveTradingAllowedByEnv ? 'text-amber-400' : 'text-rose-400'}>
-              LIVE GATE: {credentials?.liveTradingAllowedByEnv ? 'ENV_ENABLED' : 'LOCKED'}
+              LIVE GATE: {credentials?.liveTradingAllowedByEnv ? 'LIVE_ENV_ENABLED' : 'LIVE_LOCKED'}
             </span>
+            {typeof schemaVersion === 'number' && (
+              <span className="text-sky-400">SQLite v{schemaVersion}</span>
+            )}
           </div>
         </div>
       </div>
@@ -445,7 +843,7 @@ export function StrategyConfigView({
         </div>
 
         {/* Protection Toggles */}
-        <div className="pt-4 border-t border-white/8 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="pt-4 border-t border-white/8 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           <label className="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer">
             <input
               type="checkbox"
@@ -454,8 +852,8 @@ export function StrategyConfigView({
               className="mt-0.5 accent-amber-500"
             />
             <span>
-              <strong className="block font-medium">Tự động Khớp lệnh</strong>
-              <span className="text-slate-400">Cho phép Auto-Bot vào lệnh khi đạt chuẩn.</span>
+              <strong className="block font-medium">Tự động Khớp lệnh (Auto-Bot)</strong>
+              <span className="text-slate-400">Cho phép Agent tự vào lệnh trên khung {tfMeta.shortLabel} khi đạt chuẩn.</span>
             </span>
           </label>
 
@@ -469,6 +867,20 @@ export function StrategyConfigView({
             <span>
               <strong className="block font-medium">Dời SL Hòa vốn sau TP1</strong>
               <span className="text-slate-400">Chốt 50% tại TP1 và kéo Stop về Entry.</span>
+            </span>
+          </label>
+
+          <label className="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer">
+            <input
+              type="checkbox"
+              data-testid="cfg-trailing-toggle"
+              checked={config.enableTrailingStopAfterTp1 !== false}
+              onChange={(e) => updateField('enableTrailingStopAfterTp1', e.target.checked)}
+              className="mt-0.5 accent-amber-500"
+            />
+            <span>
+              <strong className="block font-medium">Trailing Stop ATR sau TP1</strong>
+              <span className="text-slate-400">Khóa lãi tiếp tục theo {effectiveAuto.trailingAtrMult}x ATR khi giá đi đúng hướng.</span>
             </span>
           </label>
 
@@ -494,7 +906,7 @@ export function StrategyConfigView({
             />
             <span>
               <strong className="block font-medium">Chờ Nến Đóng Cửa</strong>
-              <span className="text-slate-400">Không mở lệnh mới trên nến M15 chưa đóng.</span>
+              <span className="text-slate-400">Không mở lệnh mới trên nến {tfMeta.shortLabel} chưa đóng.</span>
             </span>
           </label>
         </div>
@@ -504,11 +916,12 @@ export function StrategyConfigView({
       <div className="bg-[#0C121E] border border-white/10 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-3">
           <h2 className="font-display text-base font-semibold text-slate-100">
-            Trọng số Biểu quyết của Đội Agents Phân tích
+            Trọng số Biểu quyết của 5 Chuyên gia Phân tích
           </h2>
           <span className="text-xs font-mono tabular-nums text-slate-400">
-            Tỷ trọng chuẩn hóa: {normalizedShares.macro_scout}% / {normalizedShares.quant_analyst}% /{' '}
-            {normalizedShares.orderflow_radar}%
+            Chuẩn hóa: {normalizedShares.macro_scout}% / {normalizedShares.quant_analyst}% /{' '}
+            {normalizedShares.orderflow_radar}% / {normalizedShares.liquidity_hunter}% /{' '}
+            {normalizedShares.regime_sentinel}%
           </span>
         </div>
 
@@ -525,8 +938,16 @@ export function StrategyConfigView({
             className="bg-teal-400 h-full transition-all"
             style={{ width: `${normalizedShares.orderflow_radar}%` }}
           />
+          <div
+            className="bg-cyan-400 h-full transition-all"
+            style={{ width: `${normalizedShares.liquidity_hunter}%` }}
+          />
+          <div
+            className="bg-purple-400 h-full transition-all"
+            style={{ width: `${normalizedShares.regime_sentinel}%` }}
+          />
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-5">
           <div>
             <label
               htmlFor="w-macro"
@@ -540,7 +961,7 @@ export function StrategyConfigView({
             <input
               id="w-macro"
               type="range"
-              min={0.1}
+              min={0.05}
               max={0.6}
               step={0.05}
               value={config.agentWeights.macro_scout}
@@ -554,7 +975,7 @@ export function StrategyConfigView({
               htmlFor="w-quant"
               className="flex items-center justify-between text-xs font-medium text-slate-300 mb-2"
             >
-              <span>Chuyên gia Định lượng</span>
+              <span>Định lượng</span>
               <span className="font-mono tabular-nums text-indigo-400">
                 {(config.agentWeights.quant_analyst * 100).toFixed(0)}%
               </span>
@@ -584,12 +1005,56 @@ export function StrategyConfigView({
             <input
               id="w-orderflow"
               type="range"
-              min={0.1}
+              min={0.05}
               max={0.6}
               step={0.05}
               value={config.agentWeights.orderflow_radar}
               onChange={(e) => updateWeight('orderflow_radar', Number(e.target.value))}
               className="w-full accent-teal-400 cursor-pointer"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="w-liquidity"
+              className="flex items-center justify-between text-xs font-medium text-slate-300 mb-2"
+            >
+              <span>Săn Thanh khoản</span>
+              <span className="font-mono tabular-nums text-cyan-400">
+                {((config.agentWeights.liquidity_hunter ?? 0.15) * 100).toFixed(0)}%
+              </span>
+            </label>
+            <input
+              id="w-liquidity"
+              type="range"
+              min={0.05}
+              max={0.5}
+              step={0.05}
+              value={config.agentWeights.liquidity_hunter ?? 0.15}
+              onChange={(e) => updateWeight('liquidity_hunter', Number(e.target.value))}
+              className="w-full accent-cyan-400 cursor-pointer"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="w-regime"
+              className="flex items-center justify-between text-xs font-medium text-slate-300 mb-2"
+            >
+              <span>Giám sát Chế độ</span>
+              <span className="font-mono tabular-nums text-purple-400">
+                {((config.agentWeights.regime_sentinel ?? 0.15) * 100).toFixed(0)}%
+              </span>
+            </label>
+            <input
+              id="w-regime"
+              type="range"
+              min={0.05}
+              max={0.5}
+              step={0.05}
+              value={config.agentWeights.regime_sentinel ?? 0.15}
+              onChange={(e) => updateWeight('regime_sentinel', Number(e.target.value))}
+              className="w-full accent-purple-400 cursor-pointer"
             />
           </div>
         </div>
@@ -608,10 +1073,12 @@ export function StrategyConfigView({
             {reconciliation && (
               <span
                 className={`text-xs font-mono tabular-nums ${
-                  reconciliation.consistent ? 'text-emerald-400' : 'text-rose-400'
+                  reconciliation.consistent && reconciliation.status !== 'DEGRADED'
+                    ? 'text-emerald-400'
+                    : 'text-rose-400'
                 }`}
               >
-                Ledger Reconciliation: {reconciliation.consistent ? 'CONSISTENT' : 'MISMATCH'} ($
+                Ledger Reconciliation: {reconciliation.status ?? (reconciliation.consistent ? 'CONSISTENT' : 'DEGRADED')} ($
                 {reconciliation.availableBalanceUsd.toLocaleString('en-US', { maximumFractionDigits: 0 })} khả dụng)
               </span>
             )}

@@ -3,11 +3,171 @@ import type {
   DataClassificationStatus,
   HtfContext,
   MarketScenario,
+  RsiDivergenceSignal,
   StructureEvent,
   SupportResistanceLevels,
   TechnicalIndicators,
+  TimeframeGroup,
+  TimeframeKey,
   VolumeProfileSummary,
 } from './types';
+
+export interface TimeframeMetadata {
+  key: TimeframeKey;
+  label: string;
+  shortLabel: string;
+  group: TimeframeGroup;
+  groupLabel: string;
+  minutes: number;
+  stepMs: number;
+  barsPer24h: number;
+  coinbaseGranularity: number;
+  coinbaseResampleFactor: number;
+  defaultConsensusDelta: number;
+  defaultRrFloor: number;
+  maxAtrPct: number;
+  slAtrMult: number;
+  trailingAtrMult: number;
+  recommendedStyle: string;
+}
+
+export const TIMEFRAME_KEYS: TimeframeKey[] = ['1m', '5m', '15m', '30m', '1h', '4h', '1d'];
+
+export const TIMEFRAME_META: Record<TimeframeKey, TimeframeMetadata> = {
+  '1m': {
+    key: '1m',
+    label: '1 Phút (1m)',
+    shortLabel: '1M',
+    group: 'MINUTE',
+    groupLabel: 'Khung Phút',
+    minutes: 1,
+    stepMs: 60_000,
+    barsPer24h: 1440,
+    coinbaseGranularity: 60,
+    coinbaseResampleFactor: 1,
+    defaultConsensusDelta: 4,
+    defaultRrFloor: 2.15,
+    maxAtrPct: 1.8,
+    slAtrMult: 1.45,
+    trailingAtrMult: 1.15,
+    recommendedStyle: 'Scalping tốc độ cao · lọc nhiễu M5/H1 & trailing ATR chặt',
+  },
+  '5m': {
+    key: '5m',
+    label: '5 Phút (5m)',
+    shortLabel: '5M',
+    group: 'MINUTE',
+    groupLabel: 'Khung Phút',
+    minutes: 5,
+    stepMs: 300_000,
+    barsPer24h: 288,
+    coinbaseGranularity: 300,
+    coinbaseResampleFactor: 1,
+    defaultConsensusDelta: 2,
+    defaultRrFloor: 2.1,
+    maxAtrPct: 2.4,
+    slAtrMult: 1.5,
+    trailingAtrMult: 1.25,
+    recommendedStyle: 'Scalping cấu trúc · đồng bộ M5 với xu hướng H1/H4',
+  },
+  '15m': {
+    key: '15m',
+    label: '15 Phút (15m)',
+    shortLabel: '15M',
+    group: 'MINUTE',
+    groupLabel: 'Khung Phút',
+    minutes: 15,
+    stepMs: 900_000,
+    barsPer24h: 96,
+    coinbaseGranularity: 900,
+    coinbaseResampleFactor: 1,
+    defaultConsensusDelta: 0,
+    defaultRrFloor: 2.0,
+    maxAtrPct: 3.2,
+    slAtrMult: 1.55,
+    trailingAtrMult: 1.35,
+    recommendedStyle: 'Intraday chuẩn quỹ · cân bằng SMC & đa khung H1/H4',
+  },
+  '30m': {
+    key: '30m',
+    label: '30 Phút (30m)',
+    shortLabel: '30M',
+    group: 'MINUTE',
+    groupLabel: 'Khung Phút',
+    minutes: 30,
+    stepMs: 1_800_000,
+    barsPer24h: 48,
+    coinbaseGranularity: 900,
+    coinbaseResampleFactor: 2,
+    defaultConsensusDelta: 0,
+    defaultRrFloor: 2.05,
+    maxAtrPct: 3.5,
+    slAtrMult: 1.6,
+    trailingAtrMult: 1.4,
+    recommendedStyle: 'Intraday lọc nhiễu · xác nhận cấu trúc H1/H4 rõ nét',
+  },
+  '1h': {
+    key: '1h',
+    label: '1 Giờ (1h)',
+    shortLabel: '1H',
+    group: 'HOUR',
+    groupLabel: 'Khung Giờ',
+    minutes: 60,
+    stepMs: 3_600_000,
+    barsPer24h: 24,
+    coinbaseGranularity: 3600,
+    coinbaseResampleFactor: 1,
+    defaultConsensusDelta: -1,
+    defaultRrFloor: 2.2,
+    maxAtrPct: 4.2,
+    slAtrMult: 1.65,
+    trailingAtrMult: 1.45,
+    recommendedStyle: 'Swing Intraday · neo xu hướng H4/D1 & biên độ TP rộng',
+  },
+  '4h': {
+    key: '4h',
+    label: '4 Giờ (4h)',
+    shortLabel: '4H',
+    group: 'HOUR',
+    groupLabel: 'Khung Giờ',
+    minutes: 240,
+    stepMs: 14_400_000,
+    barsPer24h: 6,
+    coinbaseGranularity: 3600,
+    coinbaseResampleFactor: 4,
+    defaultConsensusDelta: -2,
+    defaultRrFloor: 2.35,
+    maxAtrPct: 5.0,
+    slAtrMult: 1.75,
+    trailingAtrMult: 1.55,
+    recommendedStyle: 'Swing Vị thế lớn · đồng thuận D1 & tối ưu giữ sóng dài',
+  },
+  '1d': {
+    key: '1d',
+    label: '1 Ngày (1d)',
+    shortLabel: '1D',
+    group: 'DAY',
+    groupLabel: 'Khung Ngày',
+    minutes: 1440,
+    stepMs: 86_400_000,
+    barsPer24h: 1,
+    coinbaseGranularity: 86400,
+    coinbaseResampleFactor: 1,
+    defaultConsensusDelta: -2,
+    defaultRrFloor: 2.5,
+    maxAtrPct: 6.5,
+    slAtrMult: 1.85,
+    trailingAtrMult: 1.7,
+    recommendedStyle: 'Macro Position · giao dịch theo cấu trúc Ngày D1 & EMA200',
+  },
+};
+
+export function getTimeframeMeta(tf?: TimeframeKey): TimeframeMetadata {
+  if (tf && tf in TIMEFRAME_META) {
+    return TIMEFRAME_META[tf];
+  }
+  return TIMEFRAME_META['15m'];
+}
 
 function finiteOr(value: number, fallback = 0): number {
   return Number.isFinite(value) ? value : fallback;
@@ -525,10 +685,38 @@ export function computeMarketStructure(
   return { structureBias: 'NEUTRAL', structureEvent: 'NONE' };
 }
 
+function scoreResampledCloses(
+  closes: number[],
+  fastPeriod: number,
+  slowPeriod: number,
+  minLen: number,
+): 'LONG' | 'SHORT' | 'NEUTRAL' {
+  if (closes.length < minLen) return 'NEUTRAL';
+  const last = closes[closes.length - 1] ?? 0;
+  const emaFast = computeEMA(closes, fastPeriod);
+  const emaSlow = computeEMA(closes, slowPeriod);
+  const rsi = computeRSI(closes, Math.min(14, Math.max(6, closes.length - 2)));
+  if (last > emaFast && emaFast > emaSlow && rsi >= 50) return 'LONG';
+  if (last < emaFast && emaFast < emaSlow && rsi <= 50) return 'SHORT';
+  return 'NEUTRAL';
+}
+
+function resampleBlockCloses(closed: Candle[], blockSize: number): number[] {
+  const out: number[] = [];
+  for (let i = blockSize - 1; i < closed.length; i += blockSize) {
+    out.push(closed[i].close);
+  }
+  return out;
+}
+
 /**
- * Computes resampled HTF bias strictly from CLOSED 15m bars (never partial remainder candles).
+ * Computes resampled HTF bias strictly from CLOSED bars (never partial remainder candles),
+ * adapting resampling block factors to the active chart timeframe.
  */
-function computeResampledHtfBias(candles: Candle[]): {
+function computeResampledHtfBias(
+  candles: Candle[],
+  timeframe: TimeframeKey = '15m',
+): {
   h1Bias: 'LONG' | 'SHORT' | 'NEUTRAL';
   h4Bias: 'LONG' | 'SHORT' | 'NEUTRAL';
   d1Bias: 'LONG' | 'SHORT' | 'NEUTRAL';
@@ -536,7 +724,8 @@ function computeResampledHtfBias(candles: Candle[]): {
   source: 'RESAMPLED_M15' | 'INSUFFICIENT';
 } {
   const closed = candles.filter((c) => c.isClosed !== false);
-  if (closed.length < 48) {
+  const closes = closed.map((c) => c.close);
+  if (closed.length < 30) {
     return {
       h1Bias: 'NEUTRAL',
       h4Bias: 'NEUTRAL',
@@ -546,43 +735,275 @@ function computeResampledHtfBias(candles: Candle[]): {
     };
   }
 
-  // Strictly complete 4-bar blocks for H1 (index 3, 7, 11, ...)
-  const h1Closes: number[] = [];
-  for (let i = 3; i < closed.length; i += 4) {
-    h1Closes.push(closed[i].close);
-  }
-  const lastH1Close = h1Closes[h1Closes.length - 1] ?? 0;
-
+  let m5Bias: 'LONG' | 'SHORT' | 'NEUTRAL' = 'NEUTRAL';
   let h1Bias: 'LONG' | 'SHORT' | 'NEUTRAL' = 'NEUTRAL';
-  if (h1Closes.length >= 21) {
-    const h1Ema9 = computeEMA(h1Closes, 9);
-    const h1Ema21 = computeEMA(h1Closes, 21);
-    const h1Rsi = computeRSI(h1Closes, 14);
-    if (lastH1Close > h1Ema9 && h1Ema9 > h1Ema21 && h1Rsi >= 50) h1Bias = 'LONG';
-    else if (lastH1Close < h1Ema9 && h1Ema9 < h1Ema21 && h1Rsi <= 50) h1Bias = 'SHORT';
-  }
-
-  // Strictly complete 16-bar blocks for H4 (index 15, 31, 47, ...)
-  const h4Closes: number[] = [];
-  for (let i = 15; i < closed.length; i += 16) {
-    h4Closes.push(closed[i].close);
-  }
-  const lastH4Close = h4Closes[h4Closes.length - 1] ?? 0;
   let h4Bias: 'LONG' | 'SHORT' | 'NEUTRAL' = 'NEUTRAL';
-  if (h4Closes.length >= 12) {
-    const h4Ema5 = computeEMA(h4Closes, 5);
-    const h4Ema12 = computeEMA(h4Closes, 12);
-    if (lastH4Close > h4Ema5 && h4Ema5 > h4Ema12) h4Bias = 'LONG';
-    else if (lastH4Close < h4Ema5 && h4Ema5 < h4Ema12) h4Bias = 'SHORT';
+  let d1Bias: 'LONG' | 'SHORT' | 'NEUTRAL' = 'NEUTRAL';
+  let sufficient = false;
+
+  if (timeframe === '1m') {
+    const m5Closes = resampleBlockCloses(closed, 5);
+    m5Bias = scoreResampledCloses(m5Closes, 9, 21, 21);
+    const h1Closes = resampleBlockCloses(closed, 60);
+    h1Bias = h1Closes.length >= 12 ? scoreResampledCloses(h1Closes, 5, 12, 12) : scoreResampledCloses(m5Closes, 12, 26, 26);
+    sufficient = m5Closes.length >= 21;
+  } else if (timeframe === '5m') {
+    m5Bias = scoreResampledCloses(closes, 9, 21, 30);
+    const h1Closes = resampleBlockCloses(closed, 12);
+    h1Bias = scoreResampledCloses(h1Closes, 6, 14, 12);
+    sufficient = h1Closes.length >= 10;
+  } else if (timeframe === '15m') {
+    if (closed.length >= 48) {
+      const h1Closes = resampleBlockCloses(closed, 4);
+      h1Bias = scoreResampledCloses(h1Closes, 9, 21, 21);
+      const h4Closes = resampleBlockCloses(closed, 16);
+      if (h4Closes.length >= 12) {
+        const lastH4 = h4Closes[h4Closes.length - 1] ?? 0;
+        const h4Ema5 = computeEMA(h4Closes, 5);
+        const h4Ema12 = computeEMA(h4Closes, 12);
+        if (lastH4 > h4Ema5 && h4Ema5 > h4Ema12) h4Bias = 'LONG';
+        else if (lastH4 < h4Ema5 && h4Ema5 < h4Ema12) h4Bias = 'SHORT';
+      }
+      sufficient = h1Closes.length >= 21 && h4Closes.length >= 12;
+    }
+  } else if (timeframe === '30m') {
+    const h1Closes = resampleBlockCloses(closed, 2);
+    h1Bias = scoreResampledCloses(h1Closes, 9, 21, 21);
+    const h4Closes = resampleBlockCloses(closed, 8);
+    h4Bias = scoreResampledCloses(h4Closes, 6, 14, 12);
+    sufficient = h1Closes.length >= 21 && h4Closes.length >= 12;
+  } else if (timeframe === '1h') {
+    h1Bias = scoreResampledCloses(closes, 9, 21, 30);
+    const h4Closes = resampleBlockCloses(closed, 4);
+    h4Bias = scoreResampledCloses(h4Closes, 7, 16, 16);
+    const d1Closes = resampleBlockCloses(closed, 24);
+    if (d1Closes.length >= 8) {
+      d1Bias = scoreResampledCloses(d1Closes, 4, 8, 8);
+    }
+    sufficient = h4Closes.length >= 16;
+  } else if (timeframe === '4h') {
+    h4Bias = scoreResampledCloses(closes, 9, 21, 30);
+    const d1Closes = resampleBlockCloses(closed, 6);
+    d1Bias = scoreResampledCloses(d1Closes, 6, 14, 14);
+    h1Bias = h4Bias;
+    sufficient = d1Closes.length >= 14;
+  } else {
+    // '1d'
+    d1Bias = scoreResampledCloses(closes, 10, 30, 30);
+    h4Bias = d1Bias;
+    sufficient = closed.length >= 30;
   }
 
   return {
     h1Bias,
     h4Bias,
-    d1Bias: 'NEUTRAL',
-    m5Bias: 'NEUTRAL',
-    source: h1Closes.length >= 21 && h4Closes.length >= 12 ? 'RESAMPLED_M15' : 'INSUFFICIENT',
+    d1Bias,
+    m5Bias,
+    source: sufficient ? 'RESAMPLED_M15' : 'INSUFFICIENT',
   };
+}
+
+/**
+ * Kaufman Efficiency Ratio (0..1):
+ * |close[n] - close[n-period]| / sum(|close[i] - close[i-1]|).
+ * Near 1 = clean directional trend; near 0 = choppy whipsaw range.
+ */
+export function computeEfficiencyRatio(closes: number[], period = 10): number {
+  if (!Array.isArray(closes) || closes.length < period + 1 || period <= 0) return 0.5;
+  const start = closes.length - period - 1;
+  const netChange = Math.abs(finiteOr(closes[closes.length - 1]) - finiteOr(closes[start]));
+  let pathLength = 0;
+  for (let i = start + 1; i < closes.length; i++) {
+    pathLength += Math.abs(finiteOr(closes[i]) - finiteOr(closes[i - 1]));
+  }
+  if (pathLength <= 0) return 0;
+  return Number(Math.max(0, Math.min(1, netChange / pathLength)).toFixed(3));
+}
+
+/**
+ * Standard statistical Z-Score of the latest close relative to trailing N-bar mean & std dev.
+ */
+export function computePriceZScore(closes: number[], period = 20): number {
+  if (!Array.isArray(closes) || closes.length < 5) return 0;
+  const slice = closes.slice(-Math.min(period, closes.length));
+  const mean = slice.reduce((acc, v) => acc + finiteOr(v, 0), 0) / slice.length;
+  const variance =
+    slice.reduce((acc, v) => acc + Math.pow(finiteOr(v, mean) - mean, 2), 0) / slice.length;
+  const std = Math.sqrt(variance);
+  if (std <= mean * 0.0001) return 0;
+  const last = finiteOr(closes[closes.length - 1], mean);
+  return Number(Math.max(-5, Math.min(5, (last - mean) / std)).toFixed(2));
+}
+
+/**
+ * Causal percentile rank (0..100) of current Bollinger Bandwidth within a trailing lookback window.
+ */
+export function computeBBPercentile(
+  closes: number[],
+  period = 20,
+  mult = 2,
+  lookback = 40,
+): number {
+  if (!Array.isArray(closes) || closes.length < period + 2) return 50;
+  const widths: number[] = [];
+  const startIdx = Math.max(period, closes.length - lookback);
+  for (let idx = startIdx; idx <= closes.length; idx++) {
+    const window = closes.slice(idx - period, idx);
+    const mean = window.reduce((a, b) => a + finiteOr(b, 0), 0) / period;
+    const variance = window.reduce((a, b) => a + Math.pow(finiteOr(b, mean) - mean, 2), 0) / period;
+    const std = Math.sqrt(variance);
+    const bw = mean > 0 ? (2 * mult * std) / mean : 0;
+    widths.push(bw);
+  }
+  if (widths.length <= 1) return 50;
+  const current = widths[widths.length - 1];
+  const belowCount = widths.slice(0, -1).filter((w) => w <= current).length;
+  return Math.round((belowCount / (widths.length - 1)) * 100);
+}
+
+/**
+ * Detects unmitigated 3-bar Fair Value Gap (FVG) over the most recent bars strictly causally.
+ */
+export function detectFairValueGap(candles: Candle[]): 'BULL_FVG' | 'BEAR_FVG' | 'NONE' {
+  if (!Array.isArray(candles) || candles.length < 5) return 'NONE';
+  const lastClose = candles[candles.length - 1].close;
+  const scanStart = Math.max(2, candles.length - 6);
+
+  for (let i = candles.length - 1; i >= scanStart; i--) {
+    const c0 = candles[i - 2];
+    const c1 = candles[i - 1];
+    const c2 = candles[i];
+    const minGap = Math.max(c1.close * 0.0006, 8);
+    // Bullish FVG: c2.low leaves an upward imbalance above c0.high, and price hasn't broken below c0.high
+    if (c2.low - c0.high >= minGap && c1.close > c1.open && lastClose >= c0.high * 0.999) {
+      return 'BULL_FVG';
+    }
+    // Bearish FVG: c0.low leaves a downward imbalance above c2.high, and price hasn't reclaimed above c0.low
+    if (c0.low - c2.high >= minGap && c1.close < c1.open && lastClose <= c0.low * 1.001) {
+      return 'BEAR_FVG';
+    }
+  }
+  return 'NONE';
+}
+
+export function computeWickRejectionRatio(candle: Candle): number {
+  const span = Math.max(candle.high - candle.low, candle.close * 0.0002);
+  const lowerWick = Math.max(0, Math.min(candle.open, candle.close) - candle.low);
+  const upperWick = Math.max(0, candle.high - Math.max(candle.open, candle.close));
+  const maxWick = Math.max(lowerWick, upperWick);
+  return Number(Math.max(0, Math.min(1, maxWick / span)).toFixed(3));
+}
+
+function computeRSISeries(closes: number[], period = 14): number[] {
+  if (!Array.isArray(closes) || closes.length === 0) return [];
+  const out = new Array<number>(closes.length).fill(50);
+  if (closes.length < period + 1) return out;
+
+  let avgGain = 0;
+  let avgLoss = 0;
+  for (let i = 1; i <= period; i++) {
+    const diff = finiteOr(closes[i]) - finiteOr(closes[i - 1]);
+    if (diff >= 0) avgGain += diff;
+    else avgLoss += Math.abs(diff);
+  }
+  avgGain /= period;
+  avgLoss /= period;
+
+  const toRsi = (g: number, l: number) => {
+    if (g === 0 && l === 0) return 50;
+    if (l === 0) return 100;
+    if (g === 0) return 0;
+    return finiteOr(100 - 100 / (1 + g / l), 50);
+  };
+
+  out[period] = toRsi(avgGain, avgLoss);
+  for (let i = period + 1; i < closes.length; i++) {
+    const diff = finiteOr(closes[i]) - finiteOr(closes[i - 1]);
+    const gain = diff > 0 ? diff : 0;
+    const loss = diff < 0 ? Math.abs(diff) : 0;
+    avgGain = (avgGain * (period - 1) + gain) / period;
+    avgLoss = (avgLoss * (period - 1) + loss) / period;
+    out[i] = toRsi(avgGain, avgLoss);
+  }
+  return out;
+}
+
+/**
+ * Strictly causal swing RSI divergence detector comparing prior window [-26..-11]
+ * against recent window [-10..-1] without any future bar access.
+ */
+export function detectRsiDivergence(candles: Candle[], period = 14): RsiDivergenceSignal {
+  if (!Array.isArray(candles) || candles.length < period + 20) return 'NONE';
+  const closes = candles.map((c) => c.close);
+  const rsiSeries = computeRSISeries(closes, period);
+
+  const n = candles.length;
+  const priorStart = Math.max(period, n - 26);
+  const priorEnd = n - 10;
+  const recentStart = n - 10;
+  const recentEnd = n;
+  if (priorEnd - priorStart < 4 || recentEnd - recentStart < 4) return 'NONE';
+
+  let priorLowPrice = Infinity;
+  let priorLowRsi = 50;
+  let priorHighPrice = -Infinity;
+  let priorHighRsi = 50;
+  for (let i = priorStart; i < priorEnd; i++) {
+    if (candles[i].low < priorLowPrice) {
+      priorLowPrice = candles[i].low;
+      priorLowRsi = rsiSeries[i];
+    }
+    if (candles[i].high > priorHighPrice) {
+      priorHighPrice = candles[i].high;
+      priorHighRsi = rsiSeries[i];
+    }
+  }
+
+  let recentLowPrice = Infinity;
+  let recentLowRsi = 50;
+  let recentHighPrice = -Infinity;
+  let recentHighRsi = 50;
+  for (let i = recentStart; i < recentEnd; i++) {
+    if (candles[i].low < recentLowPrice) {
+      recentLowPrice = candles[i].low;
+      recentLowRsi = rsiSeries[i];
+    }
+    if (candles[i].high > recentHighPrice) {
+      recentHighPrice = candles[i].high;
+      recentHighRsi = rsiSeries[i];
+    }
+  }
+
+  const priceEps = Math.max(closes[n - 1] * 0.0005, 1);
+  // Bullish divergence: price prints lower low while RSI prints meaningfully higher low (from weak/oversold zone)
+  if (
+    recentLowPrice < priorLowPrice - priceEps &&
+    recentLowRsi >= priorLowRsi + 3.5 &&
+    priorLowRsi <= 48
+  ) {
+    return 'BULL_DIV';
+  }
+  // Bearish divergence: price prints higher high while RSI prints meaningfully lower high (from strong/overbought zone)
+  if (
+    recentHighPrice > priorHighPrice + priceEps &&
+    recentHighRsi <= priorHighRsi - 3.5 &&
+    priorHighRsi >= 52
+  ) {
+    return 'BEAR_DIV';
+  }
+  return 'NONE';
+}
+
+/**
+ * Short-term volatility expansion ratio: ATR(5) / ATR(20).
+ * > 1.25 indicates expanding breakout impulse; < 0.75 indicates tight compression.
+ */
+export function computeAtrExpansionRatio(candles: Candle[]): number {
+  if (!Array.isArray(candles) || candles.length < 22) return 1;
+  const atrFast = computeATR(candles.slice(-14), 5);
+  const atrSlow = computeATR(candles.slice(-40), 20);
+  if (atrSlow <= 0 || !Number.isFinite(atrFast) || !Number.isFinite(atrSlow)) return 1;
+  return Number(Math.max(0.3, Math.min(3.0, atrFast / atrSlow)).toFixed(2));
 }
 
 export function extractIndicators(
@@ -594,8 +1015,10 @@ export function extractIndicators(
   now?: number,
   spreadBps = 0,
   realAggTradeCvdDelta: number | null = null,
+  timeframe: TimeframeKey = '15m',
 ): TechnicalIndicators {
-  const { candles, invalidRemoved, gapsDetected } = sanitizeCandles(rawCandles);
+  const tfMeta = getTimeframeMeta(timeframe);
+  const { candles, invalidRemoved, gapsDetected } = sanitizeCandles(rawCandles, tfMeta.stepMs);
   const dataIssues: string[] = [];
   const qualityFlags: string[] = [];
 
@@ -649,6 +1072,13 @@ export function extractIndicators(
   const volumeProfile = computeVolumeProfile(safeCandles, 72, 24);
   const srLevels = computeSupportResistance(safeCandles, 60);
   const { adx14, plusDi14, minusDi14 } = computeADX(safeCandles, 14);
+  const kaufmanEr = computeEfficiencyRatio(closes, 10);
+  const priceZScore20 = computePriceZScore(closes, 20);
+  const bbPercentile = computeBBPercentile(closes, 20, 2, 40);
+  const fvgSignal = hasValidData ? detectFairValueGap(safeCandles) : 'NONE';
+  const wickRejectionRatio = computeWickRejectionRatio(last);
+  const rsiDivergence = hasValidData ? detectRsiDivergence(safeCandles, 14) : 'NONE';
+  const atrExpansionRatio = hasValidData ? computeAtrExpansionRatio(safeCandles) : 1;
 
   const volWindow = safeCandles.slice(-21, -1);
   const avgVol =
@@ -661,17 +1091,17 @@ export function extractIndicators(
       : 0;
   const volStd = Math.sqrt(volVariance);
 
-  // Time-normalized volume for live in-progress M15 bar
-  const M15_MS = 15 * 60 * 1000;
+  // Time-normalized volume for live in-progress bar on active timeframe
+  const barStepMs = tfMeta.stepMs;
   let effectiveVol = last.volume;
   if (
     (!scenarioHint || scenarioHint === 'auto_live') &&
     typeof now === 'number' &&
     now >= last.time &&
-    now < last.time + M15_MS &&
+    now < last.time + barStepMs &&
     avgVol > 0
   ) {
-    const elapsedFrac = Math.min(1, Math.max(0.22, (now - last.time) / M15_MS));
+    const elapsedFrac = Math.min(1, Math.max(0.22, (now - last.time) / barStepMs));
     effectiveVol = Math.min(avgVol * 3.5, last.volume / elapsedFrac);
   }
   const volumeRatio = avgVol > 0 ? Number((effectiveVol / avgVol).toFixed(3)) : 1;
@@ -698,8 +1128,8 @@ export function extractIndicators(
   // Swing market structure bias (BOS & CHoCH)
   const { structureBias, structureEvent } = computeMarketStructure(safeCandles, ema21);
 
-  // Higher-Timeframe context (honestly distinguishing real exchange klines vs closed resampled M15)
-  const fallbackHtf = computeResampledHtfBias(safeCandles);
+  // Higher-Timeframe context (honestly distinguishing real exchange klines vs closed resampled bars)
+  const fallbackHtf = computeResampledHtfBias(safeCandles, timeframe);
   const h1Bias = htfContext ? htfContext.h1Bias : fallbackHtf.h1Bias;
   const h4Bias = htfContext ? htfContext.h4Bias : fallbackHtf.h4Bias;
   const d1Bias = htfContext?.d1Bias ?? fallbackHtf.d1Bias;
@@ -707,7 +1137,16 @@ export function extractIndicators(
   const htfSource = htfContext?.source ?? fallbackHtf.source;
 
   let htfBias: TechnicalIndicators['htfBias'] = 'NEUTRAL';
-  if ((h1Bias === 'LONG' && h4Bias !== 'SHORT') || (h4Bias === 'LONG' && h1Bias !== 'SHORT')) {
+  if (timeframe === '1d') {
+    if (d1Bias === 'LONG' || (d1Bias === 'NEUTRAL' && structureBias === 'BULLISH')) htfBias = 'LONG';
+    else if (d1Bias === 'SHORT' || (d1Bias === 'NEUTRAL' && structureBias === 'BEARISH')) htfBias = 'SHORT';
+  } else if (timeframe === '1h' || timeframe === '4h') {
+    if ((h4Bias === 'LONG' && d1Bias !== 'SHORT') || (d1Bias === 'LONG' && h4Bias !== 'SHORT')) {
+      htfBias = 'LONG';
+    } else if ((h4Bias === 'SHORT' && d1Bias !== 'LONG') || (d1Bias === 'SHORT' && h4Bias !== 'LONG')) {
+      htfBias = 'SHORT';
+    }
+  } else if ((h1Bias === 'LONG' && h4Bias !== 'SHORT') || (h4Bias === 'LONG' && h1Bias !== 'SHORT')) {
     htfBias = 'LONG';
   } else if (
     (h1Bias === 'SHORT' && h4Bias !== 'LONG') ||
@@ -808,6 +1247,13 @@ export function extractIndicators(
     htfSource,
     volumeProfile,
     srLevels,
+    kaufmanEr,
+    priceZScore20,
+    bbPercentile,
+    fvgSignal,
+    wickRejectionRatio,
+    rsiDivergence,
+    atrExpansionRatio,
     dataValid: hasValidData && last.close > 0,
     dataStatus,
     dataIssues,
@@ -830,10 +1276,16 @@ export function generateRealisticBTCSeries(
   count = 140,
   startPrice = 91800,
   seed = 20261115,
+  timeframe: TimeframeKey = '15m',
 ): Candle[] {
   const rng = createSeededRng(seed);
   const candles: Candle[] = [];
-  const stepMs = 15 * 60 * 1000;
+  const tfMeta = getTimeframeMeta(timeframe);
+  const stepMs = tfMeta.stepMs;
+  const ampScale =
+    timeframe === '15m'
+      ? 1
+      : Math.max(0.42, Math.min(2.2, Math.sqrt(tfMeta.minutes / 15)));
   const startTime = Date.now() - count * stepMs;
   let price = startPrice;
 
@@ -858,19 +1310,17 @@ export function generateRealisticBTCSeries(
       volMult = 0.85;
     }
 
-    const noise = (rng() - 0.48) * 0.0038;
+    const noise = (rng() - 0.48) * 0.0038 * ampScale;
     const open = price;
-    const close = Math.max(25000, open * (1 + drift + noise));
+    const close = Math.max(25000, open * (1 + drift * ampScale + noise));
     const spread = Math.abs(close - open);
-    const wickUp = open * (0.0008 + rng() * 0.0022);
+    const wickUp = open * (0.0008 + rng() * 0.0022) * ampScale;
     const wickDown =
-      phase === 38
-        ? open * 0.0055
-        : open * (0.0008 + rng() * 0.0022);
+      (phase === 38 ? open * 0.0055 : open * (0.0008 + rng() * 0.0022)) * ampScale;
 
     const high = Math.max(open, close) + wickUp;
     const low = Math.min(open, close) - wickDown;
-    const baseVol = 320 + rng() * 280;
+    const baseVol = (320 + rng() * 280) * Math.max(0.25, Math.min(4.5, tfMeta.minutes / 15));
     const volume = Number((baseVol * volMult * (1 + (spread / open) * 80)).toFixed(2));
 
     candles.push({
@@ -892,10 +1342,16 @@ export function generateNextSimulatedCandle(
   prevCandles: Candle[],
   scenario: MarketScenario,
   tickStep: number,
+  timeframe: TimeframeKey = '15m',
 ): Candle {
   const last = prevCandles[prevCandles.length - 1];
   const open = last?.close > 0 ? last.close : 92000;
   const rng = createSeededRng(tickStep * 7919 + Math.round(open));
+  const tfMeta = getTimeframeMeta(timeframe);
+  const ampScale =
+    timeframe === '15m'
+      ? 1
+      : Math.max(0.45, Math.min(2.1, Math.sqrt(tfMeta.minutes / 15)));
   const recentLow =
     prevCandles.length > 0
       ? Math.min(...prevCandles.slice(-11).map((c) => c.low))
@@ -907,41 +1363,45 @@ export function generateNextSimulatedCandle(
   let extraUpperWick = 0;
 
   if (scenario === 'bull_breakout') {
-    drift = 0.0022 + rng() * 0.0016;
+    drift = (0.0022 + rng() * 0.0016) * ampScale;
     volMult = 1.65;
   } else if (scenario === 'bear_flush') {
-    drift = -0.0024 - rng() * 0.0015;
+    drift = (-0.0024 - rng() * 0.0015) * ampScale;
     volMult = 1.7;
   } else if (scenario === 'liquidity_sweep') {
     // Organic candlestick wick geometry below prior swing low, closing green
-    drift = 0.0024;
-    extraLowerWick = Math.max(open * 0.0058, Math.max(0, open - recentLow) + open * 0.0015);
+    drift = 0.0024 * ampScale;
+    extraLowerWick = Math.max(
+      open * 0.0058 * ampScale,
+      Math.max(0, open - recentLow) + open * 0.0015 * ampScale,
+    );
     volMult = 2.05;
   } else if (scenario === 'choppy_range') {
-    drift = (tickStep % 2 === 0 ? 1 : -1) * (0.0004 + rng() * 0.0005);
+    drift = (tickStep % 2 === 0 ? 1 : -1) * (0.0004 + rng() * 0.0005) * ampScale;
     volMult = 0.58;
   } else {
     const wave = Math.sin(tickStep * 0.28);
-    drift = wave * 0.0018 + (rng() - 0.49) * 0.0022;
+    drift = (wave * 0.0018 + (rng() - 0.49) * 0.0022) * ampScale;
     volMult = 0.9 + Math.abs(wave) * 0.7;
     if (tickStep % 14 === 0) {
-      extraLowerWick = open * 0.0045;
-      drift = 0.0021;
+      extraLowerWick = open * 0.0045 * ampScale;
+      drift = 0.0021 * ampScale;
       volMult = 1.8;
     } else if (tickStep % 21 === 0) {
-      extraUpperWick = open * 0.0045;
-      drift = -0.0021;
+      extraUpperWick = open * 0.0045 * ampScale;
+      drift = -0.0021 * ampScale;
       volMult = 1.8;
     }
   }
 
   const close = Math.max(25000, open * (1 + drift));
-  const high = Math.max(open, close) + open * (0.0006 + rng() * 0.0014) + extraUpperWick;
-  const low = Math.min(open, close) - open * (0.0006 + rng() * 0.0014) - extraLowerWick;
-  const volume = Number(((340 + rng() * 240) * volMult).toFixed(2));
+  const high = Math.max(open, close) + open * (0.0006 + rng() * 0.0014) * ampScale + extraUpperWick;
+  const low = Math.min(open, close) - open * (0.0006 + rng() * 0.0014) * ampScale - extraLowerWick;
+  const baseVol = (340 + rng() * 240) * Math.max(0.25, Math.min(4.5, tfMeta.minutes / 15));
+  const volume = Number((baseVol * volMult).toFixed(2));
 
   return {
-    time: (last?.time ?? Date.now()) + 15 * 60 * 1000,
+    time: (last?.time ?? Date.now()) + tfMeta.stepMs,
     open: Number(open.toFixed(2)),
     high: Number(high.toFixed(2)),
     low: Number(low.toFixed(2)),

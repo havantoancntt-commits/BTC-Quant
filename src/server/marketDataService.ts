@@ -1,7 +1,8 @@
-import { computeEMA, computeRSI, sanitizeCandles } from '../engine/indicators';
+import { computeEMA, computeRSI, getTimeframeMeta, sanitizeCandles } from '../engine/indicators';
 import type {
   Candle,
   DataClassificationStatus,
+  ExchangeId,
   FeedHealthStatus,
   FeedHealthTelemetry,
   FuturesMarketMetrics,
@@ -10,10 +11,15 @@ import type {
   MarketFeedSource,
   MarketMetadata,
   MarketSnapshot,
+  MarketStreamKey,
   MarketVenue,
   OrderbookLevel,
+  StreamClassification,
+  StreamHealthEntry,
+  StreamHealthMap,
   TimeframeKey,
 } from '../engine/types';
+import { fetchExchangeMarketFeed } from './exchangeConnectors';
 
 export const SPOT_REST_HOSTS = [
   'https://data-api.binance.vision',
@@ -26,17 +32,49 @@ export const FUTURES_REST_HOSTS = [
   'https://fapi.binance.com',
 ];
 
-export const SPOT_WS_HOSTS = [
-  'wss://data-stream.binance.vision/stream?streams=btcusdt@ticker/btcusdt@kline_15m/btcusdt@depth20@1000ms/btcusdt@aggTrade',
-  'wss://stream.binance.com:9443/stream?streams=btcusdt@ticker/btcusdt@kline_15m/btcusdt@depth20@1000ms/btcusdt@aggTrade',
-];
+export function buildSpotWsHosts(tf: TimeframeKey = '15m'): string[] {
+  return [
+    `wss://data-stream.binance.vision/stream?streams=btcusdt@ticker/btcusdt@kline_${tf}/btcusdt@depth20@1000ms/btcusdt@aggTrade`,
+    `wss://stream.binance.com:9443/stream?streams=btcusdt@ticker/btcusdt@kline_${tf}/btcusdt@depth20@1000ms/btcusdt@aggTrade`,
+  ];
+}
 
-export const FUTURES_WS_HOSTS = [
-  'wss://fstream.binance.com/stream?streams=btcusdt@ticker/btcusdt@kline_15m/btcusdt@depth20@500ms/btcusdt@markPrice@1s/btcusdt@aggTrade',
-];
+export function buildFuturesWsHosts(tf: TimeframeKey = '15m'): string[] {
+  return [
+    `wss://fstream.binance.com/stream?streams=btcusdt@ticker/btcusdt@kline_${tf}/btcusdt@depth20@500ms/btcusdt@markPrice@1s/btcusdt@aggTrade`,
+  ];
+}
+
+export const SPOT_WS_HOSTS = buildSpotWsHosts('15m');
+
+export const FUTURES_WS_HOSTS = buildFuturesWsHosts('15m');
 
 const STALE_AFTER_MS = 20000;
 const AGG_TRADE_WINDOW_MS = 15 * 60 * 1000;
+
+const STREAM_MAX_AGE_MS: Record<MarketStreamKey, number> = {
+  ticker: 20_000,
+  orderbook: 20_000,
+  trades: 45_000,
+  candles: 120_000,
+  funding: 120_000,
+  openInterest: 120_000,
+  markPrice: 30_000,
+  indexPrice: 30_000,
+};
+
+export function validateOrderbookTop(
+  bestBid: number,
+  bestAsk: number,
+): { valid: boolean; reason?: string } {
+  if (!Number.isFinite(bestBid) || !Number.isFinite(bestAsk) || bestBid <= 0 || bestAsk <= 0) {
+    return { valid: false, reason: 'NON_POSITIVE_OR_NAN_BOOK' };
+  }
+  if (bestBid >= bestAsk) {
+    return { valid: false, reason: 'CROSSED_ORDERBOOK' };
+  }
+  return { valid: true };
+}
 
 function extractClosedKlineCloses(rows: Array<Array<string | number>> | null, now = Date.now()): number[] {
   if (!rows || rows.length === 0) return [];
@@ -129,7 +167,10 @@ export function buildExchangeHtfContext(params: {
   };
 }
 
-export function parseBinanceKlineRows(rows: Array<Array<string | number>>): Candle[] {
+export function parseBinanceKlineRows(
+  rows: Array<Array<string | number>>,
+  expectedStepMs = 15 * 60 * 1000,
+): Candle[] {
   const now = Date.now();
   const raw: Candle[] = rows.map((k) => {
     const closeTime = Number(k[6] ?? 0);
@@ -143,7 +184,7 @@ export function parseBinanceKlineRows(rows: Array<Array<string | number>>): Cand
       isClosed: closeTime > 0 ? now > closeTime : true,
     };
   });
-  return sanitizeCandles(raw).candles;
+  return sanitizeCandles(raw, expectedStepMs).candles;
 }
 
 export function computeFeedHealthStatus(params: {
@@ -164,6 +205,8 @@ export function computeFeedHealthStatus(params: {
 
 export class MarketDataHub {
   private activeVenue: MarketVenue = 'BINANCE_SPOT';
+  private activeExchangeId: ExchangeId = 'binance';
+  private activeTimeframe: TimeframeKey = '15m';
   private states: Record<MarketVenue, MarketSnapshot | null> = {
     BINANCE_SPOT: null,
     BINANCE_FUTURES: null,
@@ -174,13 +217,16 @@ export class MarketDataHub {
       wsConn: WebSocket | null;
       wsHostIdx: number;
       reconnectTimer: ReturnType<typeof setTimeout> | null;
+      watchdogTimer: ReturnType<typeof setInterval> | null;
       reconnectCount: number;
       rateLimit429Count: number;
       duplicatesRemoved: number;
       candleGapsDetected: number;
+      crossesRejected: number;
       sequenceNumber: number;
       serverTimeOffsetMs: number;
       exchangeTimestamp: number;
+      streamTimestamps: Record<MarketStreamKey, number | null>;
       lastError: string | null;
       inflightRefresh: Promise<MarketSnapshot | null> | null;
     }
@@ -189,13 +235,25 @@ export class MarketDataHub {
       wsConn: null,
       wsHostIdx: 0,
       reconnectTimer: null,
+      watchdogTimer: null,
       reconnectCount: 0,
       rateLimit429Count: 0,
       duplicatesRemoved: 0,
       candleGapsDetected: 0,
+      crossesRejected: 0,
       sequenceNumber: 0,
       serverTimeOffsetMs: 0,
       exchangeTimestamp: 0,
+      streamTimestamps: {
+        ticker: null,
+        orderbook: null,
+        trades: null,
+        candles: null,
+        funding: null,
+        openInterest: null,
+        markPrice: null,
+        indexPrice: null,
+      },
       lastError: null,
       inflightRefresh: null,
     },
@@ -203,13 +261,25 @@ export class MarketDataHub {
       wsConn: null,
       wsHostIdx: 0,
       reconnectTimer: null,
+      watchdogTimer: null,
       reconnectCount: 0,
       rateLimit429Count: 0,
       duplicatesRemoved: 0,
       candleGapsDetected: 0,
+      crossesRejected: 0,
       sequenceNumber: 0,
       serverTimeOffsetMs: 0,
       exchangeTimestamp: 0,
+      streamTimestamps: {
+        ticker: null,
+        orderbook: null,
+        trades: null,
+        candles: null,
+        funding: null,
+        openInterest: null,
+        markPrice: null,
+        indexPrice: null,
+      },
       lastError: null,
       inflightRefresh: null,
     },
@@ -229,6 +299,35 @@ export class MarketDataHub {
 
   public setVenue(venue: MarketVenue): void {
     this.activeVenue = venue;
+  }
+
+  public getExchangeId(): ExchangeId {
+    return this.activeExchangeId;
+  }
+
+  public setExchangeId(exchangeId: ExchangeId): boolean {
+    if (this.activeExchangeId === exchangeId) return false;
+    this.activeExchangeId = exchangeId;
+    for (const v of ['BINANCE_SPOT', 'BINANCE_FUTURES'] as const) {
+      this.states[v] = null;
+      this.healthMeta[v].candleGapsDetected = 0;
+    }
+    return true;
+  }
+
+  public getTimeframe(): TimeframeKey {
+    return this.activeTimeframe;
+  }
+
+  public setTimeframe(timeframe: TimeframeKey): boolean {
+    if (this.activeTimeframe === timeframe) return false;
+    this.activeTimeframe = timeframe;
+    // Drop cached candles if they belong to the previous timeframe so UI/agents never mix frames
+    for (const v of ['BINANCE_SPOT', 'BINANCE_FUTURES'] as const) {
+      this.states[v] = null;
+      this.healthMeta[v].candleGapsDetected = 0;
+    }
+    return true;
   }
 
   public subscribe(cb: (snap: MarketSnapshot, force: boolean) => void): () => void {
@@ -326,12 +425,84 @@ export class MarketDataHub {
     return {
       symbol: 'BTCUSDT',
       market_type: venue === 'BINANCE_FUTURES' ? 'FUTURES' : 'SPOT',
-      timeframe: '15m',
+      timeframe: this.activeTimeframe,
       exchange_timestamp: meta.exchangeTimestamp || updatedAt,
       received_timestamp: updatedAt || Date.now(),
       sequence_number: meta.sequenceNumber,
       data_status: classified.dataStatus,
       quality_flags: classified.qualityFlags,
+    };
+  }
+
+  private buildStreamHealth(
+    venue: MarketVenue,
+    source: MarketFeedSource,
+    orderbookSource: 'EXCHANGE_DEPTH' | 'UNAVAILABLE',
+    now = Date.now(),
+  ): StreamHealthMap {
+    const meta = this.healthMeta[venue];
+    const snap = this.states[venue];
+
+    const classify = (
+      key: MarketStreamKey,
+      srcLabel: string,
+      applicable = true,
+      degradedFlag = false,
+    ): StreamHealthEntry => {
+      if (!applicable) {
+        return {
+          status: 'UNAVAILABLE',
+          updatedAt: null,
+          ageMs: null,
+          maxAgeMs: STREAM_MAX_AGE_MS[key],
+          source: 'NOT_APPLICABLE_SPOT',
+          detail: 'Không áp dụng trên Binance Spot',
+        };
+      }
+      if (source === 'quant_engine_sim') {
+        return {
+          status: 'SIMULATED',
+          updatedAt: now,
+          ageMs: 0,
+          maxAgeMs: STREAM_MAX_AGE_MS[key],
+          source: 'quant_engine_sim',
+        };
+      }
+      const ts = meta.streamTimestamps[key];
+      if (!ts) {
+        return {
+          status: 'UNAVAILABLE',
+          updatedAt: null,
+          ageMs: null,
+          maxAgeMs: STREAM_MAX_AGE_MS[key],
+          source: srcLabel,
+        };
+      }
+      const ageMs = Math.max(0, now - ts);
+      let status: StreamClassification = 'LIVE';
+      if (degradedFlag) status = 'DEGRADED';
+      else if (ageMs > STREAM_MAX_AGE_MS[key]) status = 'STALE';
+      return {
+        status,
+        updatedAt: ts,
+        ageMs,
+        maxAgeMs: STREAM_MAX_AGE_MS[key],
+        source: srcLabel,
+      };
+    };
+
+    const isFutures = venue === 'BINANCE_FUTURES';
+    const hasBook = orderbookSource === 'EXCHANGE_DEPTH' && (snap?.bestBid ?? 0) < (snap?.bestAsk ?? 0);
+
+    return {
+      ticker: classify('ticker', source),
+      orderbook: classify('orderbook', orderbookSource, orderbookSource === 'EXCHANGE_DEPTH', !hasBook && orderbookSource === 'EXCHANGE_DEPTH'),
+      trades: classify('trades', `${venue}_AGGTRADE`),
+      candles: classify('candles', `${venue}_${this.activeTimeframe.toUpperCase()}_KLINE`),
+      funding: classify('funding', `${venue}_FUNDING`, isFutures),
+      openInterest: classify('openInterest', `${venue}_OPEN_INTEREST`, isFutures),
+      markPrice: classify('markPrice', `${venue}_MARK_PRICE`, isFutures),
+      indexPrice: classify('indexPrice', `${venue}_INDEX_PRICE`, isFutures),
     };
   }
 
@@ -343,19 +514,30 @@ export class MarketDataHub {
     orderbookSource: 'EXCHANGE_DEPTH' | 'UNAVAILABLE' = 'UNAVAILABLE',
   ): FeedHealthTelemetry {
     const meta = this.healthMeta[venue];
+    const now = Date.now();
     const wsConnected = meta.wsConn !== null && meta.wsConn.readyState === WebSocket.OPEN;
-    const ageMs = updatedAt > 0 ? Math.max(0, Date.now() - updatedAt) : 0;
+    const ageMs = updatedAt > 0 ? Math.max(0, now - updatedAt) : 0;
     const status = computeFeedHealthStatus({
       candlesCount,
       lastMessageAt: updatedAt,
       wsConnected,
       hasError: candlesCount < 60 && meta.lastError !== null,
+      now,
     });
     const classified = this.classifyDataStatus(status, source, orderbookSource, candlesCount);
+    const streams = this.buildStreamHealth(venue, source, orderbookSource, now);
+    if (streams.orderbook.status === 'STALE' && !classified.qualityFlags.includes('ORDERBOOK_STALE')) {
+      classified.qualityFlags.push('ORDERBOOK_STALE');
+    }
+    if (meta.crossesRejected > 0 && !classified.qualityFlags.includes(`CROSSED_BOOK_REJECTED:${meta.crossesRejected}`)) {
+      classified.qualityFlags.push(`CROSSED_BOOK_REJECTED:${meta.crossesRejected}`);
+    }
     return {
       status,
       dataStatus: classified.dataStatus,
       venue,
+      exchangeId: this.activeExchangeId,
+      timeframe: this.activeTimeframe,
       source,
       lastMessageAt: updatedAt,
       exchangeTimestamp: meta.exchangeTimestamp || updatedAt,
@@ -369,7 +551,9 @@ export class MarketDataHub {
       candleGapsDetected: meta.candleGapsDetected,
       duplicatesRemoved: meta.duplicatesRemoved,
       rateLimit429Count: meta.rateLimit429Count,
+      crossesRejected: meta.crossesRejected,
       qualityFlags: classified.qualityFlags,
+      streams,
       lastError: meta.lastError,
     };
   }
@@ -377,6 +561,7 @@ export class MarketDataHub {
   public getSnapshot(venue = this.activeVenue): MarketSnapshot | null {
     const snap = this.states[venue];
     if (!snap) return null;
+    snap.exchangeId = this.activeExchangeId;
     const obSrc = snap.orderbookSource ?? 'UNAVAILABLE';
     snap.health = this.buildHealth(venue, snap.source, snap.updatedAt, snap.candles.length, obSrc);
     snap.metadata = this.buildMetadata(
@@ -433,7 +618,7 @@ export class MarketDataHub {
           volume: Number(k[5]),
           isClosed: Date.now() > Number(k[6] ?? 0),
         }));
-        const sanitized = sanitizeCandles(raw);
+        const sanitized = sanitizeCandles(raw, getTimeframeMeta(params.interval).stepMs);
         const warnings: string[] = [];
         if (sanitized.duplicatesRemoved > 0) {
           warnings.push(`Loại bỏ ${sanitized.duplicatesRemoved} nến trùng.`);
@@ -458,6 +643,68 @@ export class MarketDataHub {
     if (meta.inflightRefresh) return meta.inflightRefresh;
 
     meta.inflightRefresh = (async () => {
+      if (this.activeExchangeId !== 'binance') {
+        try {
+          const extFeed = await fetchExchangeMarketFeed({
+            exchangeId: this.activeExchangeId,
+            venue,
+            timeframe: this.activeTimeframe,
+          });
+          if (extFeed && extFeed.candles.length > 0) {
+            const now = Date.now();
+            meta.sequenceNumber += 1;
+            meta.exchangeTimestamp = now;
+            meta.lastError = null;
+            meta.streamTimestamps.ticker = now;
+            meta.streamTimestamps.candles = now;
+            if (extFeed.orderbookSource === 'EXCHANGE_DEPTH') {
+              meta.streamTimestamps.orderbook = now;
+            }
+            const health = this.buildHealth(
+              venue,
+              extFeed.source,
+              now,
+              extFeed.candles.length,
+              extFeed.orderbookSource,
+            );
+            const snap: MarketSnapshot = {
+              venue,
+              exchangeId: extFeed.exchangeId,
+              source: extFeed.source,
+              metadata: this.buildMetadata(
+                venue,
+                extFeed.source,
+                now,
+                extFeed.orderbookSource,
+                extFeed.candles.length,
+                health.status,
+              ),
+              health,
+              candles: extFeed.candles,
+              price: extFeed.price,
+              change24hPct: extFeed.change24hPct,
+              high24h: extFeed.high24h,
+              low24h: extFeed.low24h,
+              volume24hUsd: extFeed.volume24hUsd,
+              bestBid: extFeed.bestBid,
+              bestAsk: extFeed.bestAsk,
+              orderbookImbalance: extFeed.orderbookImbalance,
+              orderbookSource: extFeed.orderbookSource,
+              orderbookBids: extFeed.orderbookBids,
+              orderbookAsks: extFeed.orderbookAsks,
+              aggTradeCvdDelta: null,
+              fundingRate: extFeed.fundingRate,
+              updatedAt: now,
+            };
+            this.states[venue] = snap;
+            this.emit(venue, true);
+            return this.getSnapshot(venue);
+          }
+        } catch (err) {
+          meta.lastError = err instanceof Error ? err.message : `${this.activeExchangeId} REST fetch failed`;
+        }
+      }
+
       const result =
         venue === 'BINANCE_FUTURES'
           ? await this.fetchBinanceFuturesRest()
@@ -465,8 +712,12 @@ export class MarketDataHub {
 
       if (result && result.candles.length > 0) {
         const prev = this.states[venue];
-        const wsHealthy = meta.wsConn && meta.wsConn.readyState === WebSocket.OPEN;
-        if (prev && wsHealthy) {
+        const wsHealthy =
+          this.activeExchangeId === 'binance' &&
+          meta.wsConn &&
+          meta.wsConn.readyState === WebSocket.OPEN;
+        const sameTimeframe = prev?.metadata?.timeframe === this.activeTimeframe;
+        if (prev && wsHealthy && sameTimeframe) {
           prev.htfContext = result.htfContext;
           if (venue === 'BINANCE_FUTURES') {
             prev.fundingRate = result.fundingRate;
@@ -500,11 +751,13 @@ export class MarketDataHub {
 
   private async fetchBinanceSpotRest(): Promise<MarketSnapshot | null> {
     const meta = this.healthMeta.BINANCE_SPOT;
+    const tf = this.activeTimeframe;
+    const tfMeta = getTimeframeMeta(tf);
     for (const host of SPOT_REST_HOSTS) {
       try {
-        const [k15, k5m, k1h, k4h, k1d, tickerJson, depthJson, timeJson] = await Promise.all([
+        const [kPrimary, k5m, k1h, k4h, k1d, tickerJson, depthJson, timeJson] = await Promise.all([
           this.fetchJsonWithTimeout<Array<Array<string | number>>>(
-            `${host}/api/v3/klines?symbol=BTCUSDT&interval=15m&limit=200`,
+            `${host}/api/v3/klines?symbol=BTCUSDT&interval=${tf}&limit=200`,
             'BINANCE_SPOT',
           ),
           this.fetchJsonWithTimeout<Array<Array<string | number>>>(
@@ -551,8 +804,8 @@ export class MarketDataHub {
           meta.exchangeTimestamp = tickerJson.closeTime;
         }
 
-        const rawCandles = parseBinanceKlineRows(k15);
-        const sanitized = sanitizeCandles(rawCandles);
+        const rawCandles = parseBinanceKlineRows(kPrimary, tfMeta.stepMs);
+        const sanitized = sanitizeCandles(rawCandles, tfMeta.stepMs);
         meta.duplicatesRemoved += sanitized.duplicatesRemoved;
         meta.candleGapsDetected = sanitized.gapsDetected;
         meta.sequenceNumber += 1;
@@ -573,16 +826,27 @@ export class MarketDataHub {
         let orderbookBids: OrderbookLevel[] = [];
         let orderbookAsks: OrderbookLevel[] = [];
 
+        meta.streamTimestamps.ticker = now;
+        if (sanitized.candles.length > 0) meta.streamTimestamps.candles = now;
+
         if (depthJson && depthJson.bids.length > 0 && depthJson.asks.length > 0) {
-          orderbookSource = 'EXCHANGE_DEPTH';
-          bestBid = Number(depthJson.bids[0][0]);
-          bestAsk = Number(depthJson.asks[0][0]);
-          orderbookBids = buildTopDepthLevels(depthJson.bids, 5);
-          orderbookAsks = buildTopDepthLevels(depthJson.asks, 5);
-          const bidVol = depthJson.bids.reduce((s, b) => s + Number(b[1]), 0);
-          const askVol = depthJson.asks.reduce((s, a) => s + Number(a[1]), 0);
-          const total = bidVol + askVol;
-          orderbookImbalance = total > 0 ? Number(((bidVol - askVol) / total).toFixed(4)) : 0;
+          const topBid = Number(depthJson.bids[0][0]);
+          const topAsk = Number(depthJson.asks[0][0]);
+          const bookCheck = validateOrderbookTop(topBid, topAsk);
+          if (bookCheck.valid) {
+            orderbookSource = 'EXCHANGE_DEPTH';
+            bestBid = topBid;
+            bestAsk = topAsk;
+            orderbookBids = buildTopDepthLevels(depthJson.bids, 5);
+            orderbookAsks = buildTopDepthLevels(depthJson.asks, 5);
+            const bidVol = depthJson.bids.reduce((s, b) => s + Number(b[1]), 0);
+            const askVol = depthJson.asks.reduce((s, a) => s + Number(a[1]), 0);
+            const total = bidVol + askVol;
+            orderbookImbalance = total > 0 ? Number(((bidVol - askVol) / total).toFixed(4)) : 0;
+            meta.streamTimestamps.orderbook = now;
+          } else {
+            meta.crossesRejected++;
+          }
         }
 
         const wsUp = meta.wsConn && meta.wsConn.readyState === WebSocket.OPEN;
@@ -620,11 +884,13 @@ export class MarketDataHub {
 
   private async fetchBinanceFuturesRest(): Promise<MarketSnapshot | null> {
     const meta = this.healthMeta.BINANCE_FUTURES;
+    const tf = this.activeTimeframe;
+    const tfMeta = getTimeframeMeta(tf);
     for (const host of FUTURES_REST_HOSTS) {
       try {
-        const [k15, k5m, k1h, k4h, k1d, tickerJson, depthJson, premJson, oiJson, timeJson] = await Promise.all([
+        const [kPrimary, k5m, k1h, k4h, k1d, tickerJson, depthJson, premJson, oiJson, timeJson] = await Promise.all([
           this.fetchJsonWithTimeout<Array<Array<string | number>>>(
-            `${host}/fapi/v1/klines?symbol=BTCUSDT&interval=15m&limit=200`,
+            `${host}/fapi/v1/klines?symbol=BTCUSDT&interval=${tf}&limit=200`,
             'BINANCE_FUTURES',
           ),
           this.fetchJsonWithTimeout<Array<Array<string | number>>>(
@@ -679,8 +945,8 @@ export class MarketDataHub {
           meta.exchangeTimestamp = tickerJson.closeTime;
         }
 
-        const rawCandles = parseBinanceKlineRows(k15);
-        const sanitized = sanitizeCandles(rawCandles);
+        const rawCandles = parseBinanceKlineRows(kPrimary, tfMeta.stepMs);
+        const sanitized = sanitizeCandles(rawCandles, tfMeta.stepMs);
         meta.duplicatesRemoved += sanitized.duplicatesRemoved;
         meta.candleGapsDetected = sanitized.gapsDetected;
         meta.sequenceNumber += 1;
@@ -701,16 +967,27 @@ export class MarketDataHub {
         let orderbookBids: OrderbookLevel[] = [];
         let orderbookAsks: OrderbookLevel[] = [];
 
+        meta.streamTimestamps.ticker = now;
+        if (sanitized.candles.length > 0) meta.streamTimestamps.candles = now;
+
         if (depthJson && depthJson.bids.length > 0 && depthJson.asks.length > 0) {
-          orderbookSource = 'EXCHANGE_DEPTH';
-          bestBid = Number(depthJson.bids[0][0]);
-          bestAsk = Number(depthJson.asks[0][0]);
-          orderbookBids = buildTopDepthLevels(depthJson.bids, 5);
-          orderbookAsks = buildTopDepthLevels(depthJson.asks, 5);
-          const bidVol = depthJson.bids.reduce((s, b) => s + Number(b[1]), 0);
-          const askVol = depthJson.asks.reduce((s, a) => s + Number(a[1]), 0);
-          const total = bidVol + askVol;
-          orderbookImbalance = total > 0 ? Number(((bidVol - askVol) / total).toFixed(4)) : 0;
+          const topBid = Number(depthJson.bids[0][0]);
+          const topAsk = Number(depthJson.asks[0][0]);
+          const bookCheck = validateOrderbookTop(topBid, topAsk);
+          if (bookCheck.valid) {
+            orderbookSource = 'EXCHANGE_DEPTH';
+            bestBid = topBid;
+            bestAsk = topAsk;
+            orderbookBids = buildTopDepthLevels(depthJson.bids, 5);
+            orderbookAsks = buildTopDepthLevels(depthJson.asks, 5);
+            const bidVol = depthJson.bids.reduce((s, b) => s + Number(b[1]), 0);
+            const askVol = depthJson.asks.reduce((s, a) => s + Number(a[1]), 0);
+            const total = bidVol + askVol;
+            orderbookImbalance = total > 0 ? Number(((bidVol - askVol) / total).toFixed(4)) : 0;
+            meta.streamTimestamps.orderbook = now;
+          } else {
+            meta.crossesRejected++;
+          }
         }
 
         const markPrice = premJson?.markPrice ? Number(premJson.markPrice) : null;
@@ -720,6 +997,11 @@ export class MarketDataHub {
         const openInterestBtc = oiJson?.openInterest ? Number(oiJson.openInterest) : null;
         const openInterestUsd =
           openInterestBtc !== null && price > 0 ? Number((openInterestBtc * price).toFixed(0)) : null;
+
+        if (markPrice && Number.isFinite(markPrice)) meta.streamTimestamps.markPrice = now;
+        if (indexPrice && Number.isFinite(indexPrice)) meta.streamTimestamps.indexPrice = now;
+        if (lastFundingRate !== null && Number.isFinite(lastFundingRate)) meta.streamTimestamps.funding = now;
+        if (openInterestBtc !== null && Number.isFinite(openInterestBtc)) meta.streamTimestamps.openInterest = now;
 
         const futuresMetrics: FuturesMarketMetrics = {
           markPrice,
@@ -768,9 +1050,10 @@ export class MarketDataHub {
 
   private async fetchCoinbaseSpotFallback(): Promise<MarketSnapshot | null> {
     try {
+      const tfMeta = getTimeframeMeta(this.activeTimeframe);
       const [candlesJson, tickerJson, statsJson] = await Promise.all([
         this.fetchJsonWithTimeout<Array<[number, number, number, number, number, number]>>(
-          'https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=900',
+          `https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=${tfMeta.coinbaseGranularity}`,
           'BINANCE_SPOT',
         ),
         this.fetchJsonWithTimeout<{ price: string; bid: string; ask: string; volume: string }>(
@@ -783,8 +1066,8 @@ export class MarketDataHub {
         ),
       ]);
 
-      const raw = candlesJson
-        .slice(0, 120)
+      const rawBase = candlesJson
+        .slice(0, Math.min(300, 120 * tfMeta.coinbaseResampleFactor))
         .reverse()
         .map((c) => ({
           time: Number(c[0]) * 1000,
@@ -795,12 +1078,33 @@ export class MarketDataHub {
           volume: Number(c[5]),
           isClosed: true,
         }));
-      const sanitized = sanitizeCandles(raw);
+      const raw =
+        tfMeta.coinbaseResampleFactor > 1
+          ? rawBase.reduce<Candle[]>((acc, item, idx) => {
+              const bucketIdx = Math.floor(idx / tfMeta.coinbaseResampleFactor);
+              if (!acc[bucketIdx]) {
+                acc[bucketIdx] = { ...item };
+              } else {
+                const cur = acc[bucketIdx];
+                cur.high = Math.max(cur.high, item.high);
+                cur.low = Math.min(cur.low, item.low);
+                cur.close = item.close;
+                cur.volume += item.volume;
+              }
+              return acc;
+            }, [])
+          : rawBase;
+      const sanitized = sanitizeCandles(raw, tfMeta.stepMs);
       if (sanitized.candles.length === 0) return null;
       const price = Number(tickerJson.price);
       const open24 = Number(statsJson.open || sanitized.candles[0].open);
       const change24hPct = open24 > 0 ? Number((((price - open24) / open24) * 100).toFixed(2)) : 0;
       const now = Date.now();
+      const meta = this.healthMeta.BINANCE_SPOT;
+      meta.sequenceNumber += 1;
+      meta.exchangeTimestamp = now;
+      meta.streamTimestamps.ticker = now;
+      meta.streamTimestamps.candles = now;
 
       const health = this.buildHealth('BINANCE_SPOT', 'coinbase_live', now, sanitized.candles.length, 'UNAVAILABLE');
       return {
@@ -829,8 +1133,30 @@ export class MarketDataHub {
     }
   }
 
-  public startWebSocket(venue: MarketVenue): void {
+  public restartWebSocket(venue: MarketVenue): void {
     if (this.stopped) return;
+    const meta = this.healthMeta[venue];
+    if (meta.reconnectTimer) {
+      clearTimeout(meta.reconnectTimer);
+      meta.reconnectTimer = null;
+    }
+    const prev = meta.wsConn;
+    meta.wsConn = null;
+    if (prev) {
+      try {
+        prev.close();
+      } catch {
+        // ignore
+      }
+    }
+    meta.wsHostIdx = 0;
+    if (this.activeExchangeId === 'binance') {
+      this.startWebSocket(venue);
+    }
+  }
+
+  public startWebSocket(venue: MarketVenue): void {
+    if (this.stopped || this.activeExchangeId !== 'binance') return;
     const meta = this.healthMeta[venue];
     if (
       meta.wsConn &&
@@ -839,7 +1165,8 @@ export class MarketDataHub {
       return;
     }
 
-    const hosts = venue === 'BINANCE_FUTURES' ? FUTURES_WS_HOSTS : SPOT_WS_HOSTS;
+    const tf = this.activeTimeframe;
+    const hosts = venue === 'BINANCE_FUTURES' ? buildFuturesWsHosts(tf) : buildSpotWsHosts(tf);
     const streamUrl = hosts[meta.wsHostIdx % hosts.length];
 
     try {
@@ -847,6 +1174,7 @@ export class MarketDataHub {
       meta.wsConn = ws;
 
       ws.addEventListener('open', () => {
+        if (meta.wsConn !== ws) return;
         meta.lastError = null;
         const snap = this.states[venue];
         if (snap) {
@@ -878,28 +1206,35 @@ export class MarketDataHub {
             const tradePrice = Number(d.p ?? 0);
             const tradeQty = Number(d.q ?? 0);
             const tradeTime = Number(d.T ?? d.E ?? Date.now());
-            if (tradePrice > 0 && tradeQty > 0) {
+            if (tradePrice > 0 && tradeQty > 0 && Number.isFinite(tradePrice) && Number.isFinite(tradeQty)) {
               // Binance aggTrade `m === true` => buyer is market maker (aggressive SELL)
               const sign = d.m ? -1 : 1;
               const signedUsdM = (sign * tradePrice * tradeQty) / 1_000_000;
               snap.aggTradeCvdDelta = this.recordAggTrade(venue, tradeTime, signedUsdM);
               meta.exchangeTimestamp = tradeTime;
+              meta.streamTimestamps.trades = Date.now();
             }
           } else if (msg.stream.includes('@ticker')) {
             const d = msg.data as Record<string, string | number | undefined>;
             const nextPrice = d.c ? Number(d.c) : snap.price;
             if (!Number.isFinite(nextPrice) || nextPrice <= 0) return;
 
+            const now = Date.now();
             snap.price = nextPrice;
             if (d.P && Number.isFinite(Number(d.P))) snap.change24hPct = Number(d.P);
             if (d.h && Number.isFinite(Number(d.h))) snap.high24h = Number(d.h);
             if (d.l && Number.isFinite(Number(d.l))) snap.low24h = Number(d.l);
             if (d.q && Number.isFinite(Number(d.q))) snap.volume24hUsd = Number(d.q);
-            if (d.b && Number.isFinite(Number(d.b))) snap.bestBid = Number(d.b);
-            if (d.a && Number.isFinite(Number(d.a))) snap.bestAsk = Number(d.a);
+            const tBid = d.b ? Number(d.b) : snap.bestBid;
+            const tAsk = d.a ? Number(d.a) : snap.bestAsk;
+            if (validateOrderbookTop(tBid, tAsk).valid) {
+              snap.bestBid = tBid;
+              snap.bestAsk = tAsk;
+            }
             if (d.E && Number.isFinite(Number(d.E))) meta.exchangeTimestamp = Number(d.E);
             snap.source = wsSource;
-            snap.updatedAt = Date.now();
+            snap.updatedAt = now;
+            meta.streamTimestamps.ticker = now;
 
             const last = snap.candles[snap.candles.length - 1];
             if (last) {
@@ -908,7 +1243,7 @@ export class MarketDataHub {
               if (snap.price < last.low) last.low = snap.price;
             }
             this.emit(venue, false);
-          } else if (msg.stream.includes('@kline_15m')) {
+          } else if (msg.stream.includes(`@kline_${this.activeTimeframe}`)) {
             const k = (msg.data as { k?: Record<string, string | number | boolean>; E?: number }).k;
             if (!k) return;
             const candle: Candle = {
@@ -920,16 +1255,18 @@ export class MarketDataHub {
               volume: Number(k.v),
               isClosed: Boolean(k.x),
             };
-            if (!Number.isFinite(candle.close) || candle.close <= 0) return;
+            if (!Number.isFinite(candle.close) || candle.close <= 0 || candle.high < candle.low) return;
             if ((msg.data as { E?: number }).E) {
               meta.exchangeTimestamp = Number((msg.data as { E?: number }).E);
             }
 
+            const now = Date.now();
+            const stepMs = getTimeframeMeta(this.activeTimeframe).stepMs;
             const last = snap.candles[snap.candles.length - 1];
             if (last && last.time === candle.time) {
               snap.candles[snap.candles.length - 1] = candle;
             } else if (!last || candle.time > last.time) {
-              if (last && candle.time - last.time > 15 * 60 * 1000 * 1.6) {
+              if (last && candle.time - last.time > stepMs * 1.6) {
                 meta.candleGapsDetected++;
                 void this.refreshRestSnapshot(venue);
               }
@@ -937,7 +1274,8 @@ export class MarketDataHub {
             }
             snap.price = candle.close;
             snap.source = wsSource;
-            snap.updatedAt = Date.now();
+            snap.updatedAt = now;
+            meta.streamTimestamps.candles = now;
             this.emit(venue, false);
           } else if (msg.stream.includes('@depth20')) {
             const d = msg.data as {
@@ -950,8 +1288,15 @@ export class MarketDataHub {
             const bidsRaw = d.bids ?? d.b;
             const asksRaw = d.asks ?? d.a;
             if (bidsRaw && asksRaw && bidsRaw.length > 0 && asksRaw.length > 0) {
-              snap.bestBid = Number(bidsRaw[0][0]);
-              snap.bestAsk = Number(asksRaw[0][0]);
+              const topBid = Number(bidsRaw[0][0]);
+              const topAsk = Number(asksRaw[0][0]);
+              if (!validateOrderbookTop(topBid, topAsk).valid) {
+                meta.crossesRejected++;
+                return;
+              }
+              const now = Date.now();
+              snap.bestBid = topBid;
+              snap.bestAsk = topAsk;
               snap.orderbookBids = buildTopDepthLevels(bidsRaw, 5);
               snap.orderbookAsks = buildTopDepthLevels(asksRaw, 5);
               snap.orderbookSource = 'EXCHANGE_DEPTH';
@@ -962,7 +1307,8 @@ export class MarketDataHub {
                 snap.orderbookImbalance = Number(((bidVol - askVol) / total).toFixed(4));
               }
               if (d.E) meta.exchangeTimestamp = Number(d.E);
-              snap.updatedAt = Date.now();
+              snap.updatedAt = now;
+              meta.streamTimestamps.orderbook = now;
               this.emit(venue, false);
             }
           } else if (msg.stream.includes('@markPrice') && venue === 'BINANCE_FUTURES') {
@@ -977,16 +1323,24 @@ export class MarketDataHub {
                 openInterestUsd: null,
               };
             }
-            if (d.p) snap.futuresMetrics.markPrice = Number(d.p);
-            if (d.i) snap.futuresMetrics.indexPrice = Number(d.i);
-            if (d.r) {
+            const now = Date.now();
+            if (d.p && Number.isFinite(Number(d.p))) {
+              snap.futuresMetrics.markPrice = Number(d.p);
+              meta.streamTimestamps.markPrice = now;
+            }
+            if (d.i && Number.isFinite(Number(d.i))) {
+              snap.futuresMetrics.indexPrice = Number(d.i);
+              meta.streamTimestamps.indexPrice = now;
+            }
+            if (d.r && Number.isFinite(Number(d.r))) {
               const rate = Number(d.r);
               snap.futuresMetrics.lastFundingRate = rate;
               snap.fundingRate = rate;
+              meta.streamTimestamps.funding = now;
             }
             if (d.T) snap.futuresMetrics.nextFundingTime = Number(d.T);
             if (d.E) meta.exchangeTimestamp = Number(d.E);
-            snap.updatedAt = Date.now();
+            snap.updatedAt = now;
             this.emit(venue, false);
           }
         } catch {
@@ -994,12 +1348,32 @@ export class MarketDataHub {
         }
       });
 
+      if (!meta.watchdogTimer) {
+        meta.watchdogTimer = setInterval(() => {
+          if (this.stopped) return;
+          const snap = this.states[venue];
+          if (!snap) return;
+          const age = Date.now() - snap.updatedAt;
+          if (age > STALE_AFTER_MS && meta.wsConn?.readyState === WebSocket.OPEN) {
+            meta.lastError = `${venue} WS liveness timeout (${Math.round(age / 1000)}s)`;
+            try {
+              meta.wsConn.close();
+            } catch {
+              // ignore
+            }
+          }
+        }, 10_000);
+      }
+
       ws.addEventListener('close', () => {
+        if (meta.wsConn !== ws) return;
         meta.wsConn = null;
         if (this.stopped) return;
         meta.wsHostIdx = (meta.wsHostIdx + 1) % hosts.length;
         meta.reconnectCount++;
-        const backoffMs = Math.min(30000, 2500 * Math.pow(1.4, Math.min(meta.reconnectCount, 5)));
+        const expDelay = 1500 * Math.pow(1.6, Math.min(meta.reconnectCount, 5));
+        const jitter = Math.floor(Math.random() * 1200);
+        const backoffMs = Math.min(30_000, expDelay + jitter);
         if (!meta.reconnectTimer) {
           meta.reconnectTimer = setTimeout(() => {
             meta.reconnectTimer = null;
@@ -1009,6 +1383,7 @@ export class MarketDataHub {
       });
 
       ws.addEventListener('error', () => {
+        if (meta.wsConn !== ws) return;
         meta.lastError = `${venue} WebSocket error`;
         try {
           ws.close();
@@ -1028,6 +1403,10 @@ export class MarketDataHub {
       if (meta.reconnectTimer) {
         clearTimeout(meta.reconnectTimer);
         meta.reconnectTimer = null;
+      }
+      if (meta.watchdogTimer) {
+        clearInterval(meta.watchdogTimer);
+        meta.watchdogTimer = null;
       }
       if (meta.wsConn) {
         try {
