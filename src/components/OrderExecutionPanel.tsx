@@ -408,8 +408,10 @@ export function OrderExecutionDesk({
 
   const limitPresets: Array<{ id: string; label: string; price: number }> = [];
   if (currentPrice > 0) {
-    const bidPx = Math.round(bestBid ?? currentPrice * 0.9995);
-    const askPx = Math.round(bestAsk ?? currentPrice * 1.0005);
+    const rawBid = bestBid !== null && bestBid < currentPrice ? bestBid : currentPrice * 0.9995;
+    const bidPx = Math.max(1, Math.min(Math.floor(rawBid), Math.floor(currentPrice) - 1));
+    const rawAsk = bestAsk !== null && bestAsk > currentPrice ? bestAsk : currentPrice * 1.0005;
+    const askPx = Math.max(bidPx + 1, Math.ceil(rawAsk));
     limitPresets.push({ id: 'bid', label: `Bid $${formatUsd(bidPx, 0)}`, price: bidPx });
     if (Math.abs(askPx - bidPx) >= 2) {
       limitPresets.push({ id: 'ask', label: `Ask $${formatUsd(askPx, 0)}`, price: askPx });
@@ -748,7 +750,9 @@ export function OrderExecutionDesk({
                 onClick={() => {
                   setOrderType(t);
                   if (t === 'LIMIT' && !limitPriceInput && currentPrice > 0) {
-                    setLimitPriceInput(String(Math.round(bestBid ?? currentPrice)));
+                    const rawBid = bestBid !== null && bestBid < currentPrice ? bestBid : currentPrice * 0.9995;
+                    const defaultMakerBid = Math.max(1, Math.min(Math.floor(rawBid), Math.floor(currentPrice) - 1));
+                    setLimitPriceInput(String(defaultMakerBid));
                   }
                 }}
                 data-testid={`order-type-${t.toLowerCase()}`}

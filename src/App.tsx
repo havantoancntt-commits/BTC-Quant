@@ -54,7 +54,8 @@ import type {
   StrategyConfig,
   TimeframeKey,
 } from './engine/types';
-import type { CameraPreset } from './three/AgentWarRoomScene';
+import { computeMultiTimeframeLiquidationHeatmap } from './engine/liquidationHeatmap';
+import type { CameraPreset, HologramLayerMode } from './three/AgentWarRoomScene';
 import { TopBar, type WorkspaceTab } from './components/TopBar';
 import { WarRoom3DCanvas } from './components/WarRoom3DCanvas';
 import { BottomDock } from './components/BottomDock';
@@ -249,6 +250,8 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [simSpeed, setSimSpeed] = useState<number>(1);
   const [activePreset, setActivePreset] = useState<CameraPreset>('overview');
+  const [hologramLayer, setHologramLayer] = useState<HologramLayerMode>('ALL');
+  const [aiDirector, setAiDirector] = useState<boolean>(false);
   const [cameraRequest, setCameraRequest] = useState<{
     preset: CameraPreset;
     agentId?: AgentId | null;
@@ -264,6 +267,7 @@ export default function App() {
   const closedSubmittedPosIdRef = useRef<string | null>(null);
   const lastEvaluatedClosedCandleRef = useRef<number>(0);
   const lastProtectiveTriggerAtRef = useRef<number>(0);
+  const stateHydrationPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const botRunningRef = useRef<boolean>(botRunning);
   botRunningRef.current = botRunning;
   const executeCycleStepRef = useRef<
@@ -488,20 +492,27 @@ export default function App() {
     let mounted = true;
     void ensureOperatorSession(false);
 
-    fetch('/api/state')
+    stateHydrationPromiseRef.current = fetch('/api/state')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!mounted || !data?.ok) return;
-        if (data.config) setConfig(data.config);
+        if (data.config) {
+          setConfig(data.config);
+          stateRef.current.config = data.config;
+        }
         if (data.accountState) {
           setAccountState(data.accountState);
           setEquity(data.accountState.equity);
+          stateRef.current.accountState = data.accountState;
+          stateRef.current.equity = data.accountState.equity;
         }
         if (data.activePosition !== undefined) {
           setActivePosition(data.activePosition);
+          stateRef.current.activePosition = data.activePosition;
         }
         if (Array.isArray(data.trades)) {
           setLiveTrades(data.trades);
+          stateRef.current.liveTrades = data.trades;
           const startCap =
             data.config?.initialCapital ?? DEFAULT_STRATEGY_CONFIG.initialCapital;
           const chrono = [...data.trades].sort(
@@ -524,6 +535,7 @@ export default function App() {
         }
         if (data.reconciliation) {
           setReconciliation(data.reconciliation);
+          stateRef.current.reconciliation = data.reconciliation;
         }
         if (Array.isArray(data.riskEvents)) {
           setRiskEvents(data.riskEvents);
@@ -890,55 +902,43 @@ export default function App() {
 
       if (stateRef.current.scenario === 'auto_live') {
         setDataSource(snap.source);
-        if (snap.health) setFeedHealth(snap.health);
+        stateRef.current.dataSource = snap.source;
+        if (snap.health) {
+          setFeedHealth(snap.health);
+          stateRef.current.feedHealth = snap.health;
+        }
         setCandles(snap.candles);
+        stateRef.current.candles = snap.candles;
         setLivePrice(snap.price);
         setLiveChange24hPct(snap.change24hPct);
         setBestBid(snap.bestBid);
+        stateRef.current.bestBid = snap.bestBid;
         setBestAsk(snap.bestAsk);
+        stateRef.current.bestAsk = snap.bestAsk;
         setOrderbookSource(snap.orderbookSource);
         setAggTradeCvdDelta(snap.aggTradeCvdDelta);
+        stateRef.current.aggTradeCvdDelta = snap.aggTradeCvdDelta;
         if (Array.isArray(data.orderbookBids) && data.orderbookBids.length > 0) {
           setOrderbookBids(data.orderbookBids);
         }
         if (Array.isArray(data.orderbookAsks) && data.orderbookAsks.length > 0) {
           setOrderbookAsks(data.orderbookAsks);
         }
-        setLiveOrderbookImbalance(hasDepth ? snap.orderbookImbalance : undefined);
+        const resolvedImb = hasDepth ? snap.orderbookImbalance : undefined;
+        setLiveOrderbookImbalance(resolvedImb);
+        stateRef.current.liveOrderbookImbalance = resolvedImb;
         setFundingRate(snap.fundingRate);
+        stateRef.current.fundingRate = snap.fundingRate;
         setFuturesMetrics(snap.futuresMetrics);
         if (snap.htfContext) {
           setHtfContext(snap.htfContext);
+          stateRef.current.htfContext = snap.htfContext;
         }
         setLastTickAt(snap.updatedAt);
       }
 
       if (runInitialCycle) {
-        const firstCycleId = cycleCounterRef.current++;
-        const s = stateRef.current;
-        const firstRun = runPipelineCycle({
-          cycleId: firstCycleId,
-          candles: snap.candles,
-          fundingRate: snap.venue === 'BINANCE_FUTURES' ? snap.fundingRate : null,
-          equity: s.equity,
-          activePosition: s.activePosition,
-          config: s.config,
-          scenarioHint: 'auto_live',
-          liveOrderbookImbalance: hasDepth ? snap.orderbookImbalance : undefined,
-          spreadBps: computeCurrentSpreadBps(snap.bestBid, snap.bestAsk),
-          realAggTradeCvdDelta: snap.aggTradeCvdDelta,
-          htfContext: snap.htfContext,
-          accountState: s.accountState,
-          dataQuality: snap.health?.status ?? 'HEALTHY',
-          pendingAutoOrder: null,
-        });
-        setCurrentCycle(firstRun.cycle);
-        setCycleHistory((prev) => [firstRun.cycle, ...prev].slice(0, 30));
-        setActivePosition(firstRun.nextPosition);
-        const firstPending = firstRun.nextPendingAutoOrder ?? null;
-        setPendingAutoOrder(firstPending);
-        stateRef.current.pendingAutoOrder = firstPending;
-        setEquity(firstRun.equityAfter);
+        executeCycleStepRef.current(false);
       }
       return true;
     };
@@ -1252,19 +1252,28 @@ export default function App() {
 
     async function bootstrapMarket() {
       let hydratedLive = false;
+      let marketData: Parameters<typeof hydrateMarketPayload>[0] | null = null;
       try {
         const controller = new AbortController();
         const timer = window.setTimeout(() => controller.abort(), 3500);
-        const res = await fetch(
-          `/api/btc-market?venue=${encodeURIComponent(selectedVenue)}&exchangeId=${encodeURIComponent(selectedExchangeId)}&interval=${encodeURIComponent(selectedTimeframe)}`,
-          {
-            signal: controller.signal,
-          },
-        );
+        const [res] = await Promise.all([
+          fetch(
+            `/api/btc-market?venue=${encodeURIComponent(selectedVenue)}&exchangeId=${encodeURIComponent(selectedExchangeId)}&interval=${encodeURIComponent(selectedTimeframe)}`,
+            {
+              signal: controller.signal,
+            },
+          ),
+          Promise.race([
+            stateHydrationPromiseRef.current,
+            new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+          ]),
+        ]);
         window.clearTimeout(timer);
         if (res.ok && mounted) {
-          const data = await res.json();
-          hydratedLive = hydrateMarketPayload(data, true);
+          marketData = await res.json();
+          if (marketData && mounted) {
+            hydratedLive = hydrateMarketPayload(marketData, true);
+          }
         }
       } catch {
         // Fallback remains isolated until SSE completes
@@ -1315,7 +1324,7 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [botRunning, simSpeed, executeCycleStep]);
 
-  // Keyboard shortcuts: 'H' toggles 3D control dock, 'C' toggles Council/Order drawer, 'Escape' closes drawer
+  // Keyboard shortcuts: 'H' toggles Cinema HUD, 'C' toggles Council/Order drawer, '1'..'5' camera modes, 'Escape' closes drawer
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
@@ -1330,6 +1339,28 @@ export default function App() {
         setDockCollapsed((v) => !v);
       } else if (k === 'c') {
         setDrawerOpen((v) => !v);
+      } else if (k === '1') {
+        setAiDirector(false);
+        setActivePreset('overview');
+        setSelectedAgentId(null);
+        setCameraRequest((prev) => ({ preset: 'overview', seq: (prev?.seq ?? 0) + 1 }));
+      } else if (k === '2') {
+        setAiDirector(false);
+        setActivePreset('command_wall');
+        setSelectedAgentId(null);
+        setCameraRequest((prev) => ({ preset: 'command_wall', seq: (prev?.seq ?? 0) + 1 }));
+      } else if (k === '3') {
+        setAiDirector(false);
+        setActivePreset('btc_core');
+        setSelectedAgentId(null);
+        setCameraRequest((prev) => ({ preset: 'btc_core', seq: (prev?.seq ?? 0) + 1 }));
+      } else if (k === '4') {
+        setAiDirector(false);
+        setActivePreset('risk_desk');
+        setSelectedAgentId(null);
+        setCameraRequest((prev) => ({ preset: 'risk_desk', seq: (prev?.seq ?? 0) + 1 }));
+      } else if (k === '5') {
+        setAiDirector((v) => !v);
       } else if (e.key === 'Escape') {
         setDrawerOpen(false);
       }
@@ -1341,6 +1372,7 @@ export default function App() {
   const handleSelectAgent = useCallback((agentId: AgentId | null) => {
     setSelectedAgentId(agentId);
     if (agentId) {
+      setAiDirector(false);
       setActivePreset('agent_focus');
       setCameraRequest((prev) => ({
         preset: 'agent_focus',
@@ -1351,6 +1383,7 @@ export default function App() {
   }, []);
 
   const handleSelectCameraPreset = useCallback((preset: CameraPreset) => {
+    setAiDirector(false);
     setActivePreset(preset);
     if (preset !== 'agent_focus') {
       setSelectedAgentId(null);
@@ -1359,6 +1392,10 @@ export default function App() {
       preset,
       seq: (prev?.seq ?? 0) + 1,
     }));
+  }, []);
+
+  const handleToggleAiDirector = useCallback(() => {
+    setAiDirector((v) => !v);
   }, []);
 
   const handleTriggerScan = useCallback(() => {
@@ -1403,22 +1440,32 @@ export default function App() {
       stateRef.current.config = nextCfg;
       setConfig(nextCfg);
       if (liveTrades.length === 0 && !activePosition) {
+        const capChanged = prevCfg.initialCapital !== nextCfg.initialCapital;
         setEquity(nextCfg.initialCapital);
+        stateRef.current.equity = nextCfg.initialCapital;
         setEquityHistory([nextCfg.initialCapital]);
-        setAccountState((prev) => ({
-          ...prev,
-          equity: nextCfg.initialCapital,
-          peakEquity: Math.max(prev.peakEquity, nextCfg.initialCapital),
-          dailyStartEquity: nextCfg.initialCapital,
-          weeklyStartEquity: nextCfg.initialCapital,
-        }));
+        setAccountState((prev) => {
+          const updatedAcc: RiskAccountState = {
+            ...prev,
+            equity: nextCfg.initialCapital,
+            peakEquity: capChanged
+              ? nextCfg.initialCapital
+              : Math.max(prev.peakEquity, nextCfg.initialCapital),
+            dailyStartEquity: nextCfg.initialCapital,
+            weeklyStartEquity: nextCfg.initialCapital,
+          };
+          stateRef.current.accountState = updatedAcc;
+          return updatedAcc;
+        });
       }
       const sizingChanged =
         prevCfg.sizingMethod !== nextCfg.sizingMethod ||
         prevCfg.riskPerTradePct !== nextCfg.riskPerTradePct ||
         prevCfg.maxLeverage !== nextCfg.maxLeverage ||
         prevCfg.dynamicLeverageEnabled !== nextCfg.dynamicLeverageEnabled ||
-        prevCfg.marketVenue !== nextCfg.marketVenue;
+        prevCfg.marketVenue !== nextCfg.marketVenue ||
+        prevCfg.minConsensusScore !== nextCfg.minConsensusScore ||
+        prevCfg.agentWeights !== nextCfg.agentWeights;
       if (sizingChanged && stateRef.current.candles.length >= 25) {
         window.setTimeout(() => {
           executeCycleStepRef.current?.(false);
@@ -1609,11 +1656,18 @@ export default function App() {
     const cap = stateRef.current.config.initialCapital;
     const freshAcc = createInitialRiskAccountState(cap);
     pendingLimitPositionsRef.current.clear();
+    tp1SubmittedPosIdRef.current = null;
+    closedSubmittedPosIdRef.current = null;
+    lastEvaluatedClosedCandleRef.current = 0;
+    stateRef.current.accountState = freshAcc;
+    stateRef.current.equity = cap;
+    stateRef.current.activePosition = null;
+    stateRef.current.pendingAutoOrder = null;
+    stateRef.current.liveTrades = [];
     setAccountState(freshAcc);
     setEquity(cap);
     setActivePosition(null);
     setPendingAutoOrder(null);
-    stateRef.current.pendingAutoOrder = null;
     setLiveTrades([]);
     setOrders([]);
     setRiskEvents([]);
@@ -1741,10 +1795,38 @@ export default function App() {
           tp1SubmittedPosIdRef.current = null;
           closedSubmittedPosIdRef.current = null;
           const fillPx = orderRecord.executedPrice ?? result.position.entryPrice;
+          const isLong = side === 'LONG';
+          const slDist = Math.abs(result.position.entryPrice - result.position.initialStopLoss);
+          const tp1Dist = Math.abs(result.position.takeProfit1 - result.position.entryPrice);
+          const tp2Dist = Math.abs(result.position.takeProfit2 - result.position.entryPrice);
+          const qty = orderRecord.executedQtyBtc > 0 ? orderRecord.executedQtyBtc : result.position.sizeBtc;
+          const effLev =
+            result.position.leverageUsed ??
+            (s.config.marketVenue === 'BINANCE_SPOT' ? 1 : Math.max(1, s.config.maxLeverage));
+          const notional = Number((fillPx * qty).toFixed(2));
+          const liqPrice =
+            s.config.marketVenue === 'BINANCE_FUTURES' && effLev > 1
+              ? Number(
+                  (isLong
+                    ? Math.max(0.01, fillPx * (1 - 1 / effLev + 0.005))
+                    : fillPx * (1 + 1 / effLev - 0.005)
+                  ).toFixed(2),
+                )
+              : null;
+          const nextSl = Number((isLong ? Math.max(0.01, fillPx - slDist) : fillPx + slDist).toFixed(2));
           const promoted: Position = {
             ...result.position,
             entryPrice: fillPx,
             currentPrice: fillPx,
+            sizeBtc: qty,
+            remainingBtc: qty,
+            notionalUsd: notional,
+            marginUsedUsd: Number((notional / effLev).toFixed(2)),
+            liquidationPrice: liqPrice,
+            stopLoss: nextSl,
+            initialStopLoss: nextSl,
+            takeProfit1: Number((isLong ? fillPx + tp1Dist : Math.max(0.01, fillPx - tp1Dist)).toFixed(2)),
+            takeProfit2: Number((isLong ? fillPx + tp2Dist : Math.max(0.01, fillPx - tp2Dist)).toFixed(2)),
             feesPaidUsd: orderRecord.feeUsd,
             realizedPartialPnl: -orderRecord.feeUsd,
           };
@@ -2007,6 +2089,31 @@ export default function App() {
     [config.initialCapital, equity, activePosition, liveTrades, equityHistory],
   );
 
+  const liquidationHeatmap = useMemo(
+    () =>
+      computeMultiTimeframeLiquidationHeatmap({
+        candles,
+        price: currentPrice,
+        indicators,
+        timeframe: config.tradingTimeframe,
+        htfContext: isUsingLiveStream ? htfContext : undefined,
+        futuresMetrics: isUsingLiveStream ? futuresMetrics : undefined,
+        orderbookBids: isUsingLiveStream ? orderbookBids : [],
+        orderbookAsks: isUsingLiveStream ? orderbookAsks : [],
+      }),
+    [
+      candles,
+      currentPrice,
+      indicators,
+      config.tradingTimeframe,
+      isUsingLiveStream,
+      htfContext,
+      futuresMetrics,
+      orderbookBids,
+      orderbookAsks,
+    ],
+  );
+
   const syncPayload = useMemo(
     () => ({
       candles,
@@ -2017,7 +2124,13 @@ export default function App() {
       simSpeed,
       hasActivePosition: activePosition !== null,
       positionSide: activePosition?.side ?? null,
+      activePosition,
       pendingAutoOrder,
+      orderbookBids: isUsingLiveStream ? orderbookBids : [],
+      orderbookAsks: isUsingLiveStream ? orderbookAsks : [],
+      liquidationHeatmap,
+      hologramLayer,
+      aiDirector,
       drawerOpen,
       tradingTimeframe: config.tradingTimeframe,
       autoExecute: config.autoExecute,
@@ -2032,6 +2145,12 @@ export default function App() {
       simSpeed,
       activePosition,
       pendingAutoOrder,
+      isUsingLiveStream,
+      orderbookBids,
+      orderbookAsks,
+      liquidationHeatmap,
+      hologramLayer,
+      aiDirector,
       drawerOpen,
       config.tradingTimeframe,
       config.autoExecute,
@@ -2097,12 +2216,14 @@ export default function App() {
                 syncPayload={syncPayload}
                 cameraRequest={cameraRequest}
                 onSelectAgent={handleSelectAgent}
+                onUserOrbitStart={() => setAiDirector(false)}
               />
 
-              {/* Responsive Top Bar Overlay: Telemetry HUD + Council Drawer Toggle (never overlaps on mobile) */}
-              <div className="fixed top-[6.6rem] md:top-16 inset-x-2.5 sm:inset-x-3 md:inset-x-4 z-30 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-1.5 sm:gap-2 pointer-events-none">
-              <div className="bg-[#0C121E]/95 border border-white/12 rounded-xl px-2.5 md:px-4 py-2 md:py-3 max-w-full sm:max-w-[calc(100%-16rem)] shadow-xl pointer-events-auto self-start">
-                <div className="flex flex-wrap items-center gap-2 mb-1.5 text-[10px] font-mono">
+              {/* Responsive Top Bar Overlay: Telemetry HUD + Council Drawer Toggle (hidden cleanly in Cinema Mode) */}
+              {!dockCollapsed && (
+              <div className="fixed top-[6.35rem] md:top-16 inset-x-2.5 sm:inset-x-3 md:inset-x-4 z-30 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-1.5 sm:gap-2 pointer-events-none">
+              <div className="bg-[#0C121E]/95 border border-white/12 rounded-xl px-2.5 md:px-3.5 py-1.5 md:py-2 max-w-full sm:max-w-[calc(100%-16rem)] shadow-xl pointer-events-auto self-start">
+                <div className="flex flex-wrap items-center gap-1.5 mb-1 text-[10px] font-mono">
                   <span
                     data-testid="data-integrity-badge"
                     className={`px-1.5 py-0.5 rounded border font-semibold ${
@@ -2115,7 +2236,7 @@ export default function App() {
                   >
                     {standardizedDataStatus}
                   </span>
-                  <span className="px-1.5 py-0.5 rounded border border-white/15 text-slate-300">
+                  <span className="hidden sm:inline-block px-1.5 py-0.5 rounded border border-white/15 text-slate-300">
                     {`${
                       selectedExchangeId === 'bybit'
                         ? 'Bybit'
@@ -2138,7 +2259,7 @@ export default function App() {
                   </span>
                   <span
                     data-testid="hud-auto-badge"
-                    className={`px-1.5 py-0.5 rounded border font-semibold ${
+                    className={`hidden sm:inline-block px-1.5 py-0.5 rounded border font-semibold ${
                       config.autoExecute
                         ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
                         : 'border-white/15 text-slate-400'
@@ -2148,7 +2269,7 @@ export default function App() {
                   </span>
                   <span
                     data-testid="hud-execution-mode-badge"
-                    className={`px-1.5 py-0.5 rounded border font-semibold ${
+                    className={`hidden sm:inline-block px-1.5 py-0.5 rounded border font-semibold ${
                       config.executionMode === 'LIVE' && !credentials?.liveTradingAllowedByEnv
                         ? 'border-rose-500/40 text-rose-300 bg-rose-500/10'
                         : config.executionMode === 'PAPER'
@@ -2220,11 +2341,11 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-baseline gap-x-5 gap-y-2">
+                <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
                   <div>
                     <span
                       data-testid="btc-feed-source"
-                      className="text-[11px] text-slate-400 block font-mono tabular-nums"
+                      className="text-[10px] text-slate-400 block font-mono tabular-nums"
                     >
                       BTC/USDT · {formatFeedSourceLabel(dataSource, config.marketVenue)}
                       {isUsingLiveStream && lastTickAt
@@ -2234,7 +2355,7 @@ export default function App() {
                     <div className="flex items-baseline gap-2">
                       <span
                         data-testid="btc-live-price"
-                        className="font-mono text-xl font-bold text-slate-50 tabular-nums"
+                        className="font-mono text-lg sm:text-xl font-bold text-slate-50 tabular-nums"
                       >
                         ${currentPrice.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                       </span>
@@ -2355,12 +2476,17 @@ export default function App() {
                 onRequestGeminiAdvisory={handleRequestGeminiAdvisory}
               />
               </div>
+              )}
 
               <BottomDock
                 collapsed={dockCollapsed}
                 onToggleCollapse={() => setDockCollapsed((v) => !v)}
                 activePreset={activePreset}
                 onSelectPreset={handleSelectCameraPreset}
+                aiDirector={aiDirector}
+                onToggleAiDirector={handleToggleAiDirector}
+                hologramLayer={hologramLayer}
+                onChangeHologramLayer={setHologramLayer}
                 simSpeed={simSpeed}
                 onChangeSpeed={setSimSpeed}
                 scenario={scenario}
@@ -2378,6 +2504,11 @@ export default function App() {
             <PipelineDeepDiveView
               cycle={currentCycle}
               indicators={indicators}
+              candles={candles}
+              htfContext={htfContext}
+              futuresMetrics={futuresMetrics}
+              orderbookBids={orderbookBids}
+              orderbookAsks={orderbookAsks}
               cycleHistory={cycleHistory}
               riskEvents={riskEvents}
               healthTelemetry={feedHealth}
@@ -2398,6 +2529,13 @@ export default function App() {
                 (equity + (activePosition ? activePosition.unrealizedPnl : 0)).toFixed(2),
               )}
               activePosition={activePosition}
+              onApplyCalibratedConfig={(patch) =>
+                handleUpdateConfig((prev) => ({
+                  ...prev,
+                  ...patch,
+                  agentWeights: patch.agentWeights ? { ...patch.agentWeights } : prev.agentWeights,
+                }))
+              }
             />
           )}
 

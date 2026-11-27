@@ -476,7 +476,7 @@ export function createQuantServerApp(options?: {
   });
 
   // Real Historical BTC Klines Loader for Mode B Historical Backtest
-  app.get('/api/historical-klines', async (req, res) => {
+  app.get('/api/historical-klines', postLimiter, async (req, res) => {
     const reqVenue = String(req.query.venue || 'BINANCE_SPOT') as MarketVenue;
     const venue: MarketVenue = VALID_VENUES.has(reqVenue) ? reqVenue : 'BINANCE_SPOT';
     const reqInterval = String(req.query.interval || '15m') as TimeframeKey;
@@ -658,7 +658,9 @@ export function createQuantServerApp(options?: {
         !Number.isFinite(body.accountState.equity) ||
         body.accountState.equity < 0 ||
         !Number.isFinite(body.accountState.peakEquity) ||
-        body.accountState.peakEquity < 0
+        body.accountState.peakEquity < 0 ||
+        !Number.isFinite(body.accountState.dailyPnlUsd) ||
+        !Number.isFinite(body.accountState.weeklyPnlUsd)
       ) {
         res.status(400).json({ ok: false, error: 'Dữ liệu accountState không hợp lệ.' });
         return;
@@ -678,10 +680,22 @@ export function createQuantServerApp(options?: {
       }
       repo.saveActivePosition(body.activePosition);
     }
-    if (body.newTrade && body.newTrade.id) {
+    if (
+      body.newTrade &&
+      typeof body.newTrade.id === 'string' &&
+      body.newTrade.id.trim().length > 0 &&
+      Number.isFinite(body.newTrade.pnlUsd) &&
+      Number.isFinite(body.newTrade.entryPrice) &&
+      body.newTrade.entryPrice > 0
+    ) {
       repo.upsertTrade(body.newTrade);
     }
-    if (body.riskEvent && body.riskEvent.id) {
+    if (
+      body.riskEvent &&
+      typeof body.riskEvent.id === 'string' &&
+      body.riskEvent.id.trim().length > 0 &&
+      typeof body.riskEvent.message === 'string'
+    ) {
       repo.addRiskEvent(body.riskEvent);
     }
     res.json({ ok: true });
@@ -739,7 +753,7 @@ export function createQuantServerApp(options?: {
     if (
       !body ||
       typeof body.clientOrderId !== 'string' ||
-      body.clientOrderId.length < 4 ||
+      !/^[A-Za-z0-9_-]{4,64}$/.test(body.clientOrderId) ||
       (body.side !== 'BUY' && body.side !== 'SELL') ||
       (body.positionSide !== 'LONG' && body.positionSide !== 'SHORT') ||
       !Number.isFinite(Number(body.qtyBtc)) ||
@@ -775,6 +789,9 @@ export function createQuantServerApp(options?: {
     const reconcile = executor.getPaperReconciliation();
 
     if (!reduceOnly) {
+      if (venue === 'BINANCE_SPOT' && body.positionSide === 'SHORT') {
+        serverRiskViolations.push('SPOT_SHORT_BLOCKED: Thị trường Spot 1x không cho phép mở vị thế SHORT.');
+      }
       if (acc.emergencyStopActive) {
         serverRiskViolations.push('EMERGENCY_STOP: Kill Switch đang bật — server chặn toàn bộ lệnh mới.');
       }
@@ -794,6 +811,10 @@ export function createQuantServerApp(options?: {
       const dailyLimitUsd = (acc.dailyStartEquity * cfg.maxDailyLossPct) / 100;
       if (dailyLimitUsd > 0 && acc.dailyPnlUsd <= -dailyLimitUsd) {
         serverRiskViolations.push(`DAILY_LOSS_LIMIT: Đã chạm giới hạn lỗ ngày (-${cfg.maxDailyLossPct}%).`);
+      }
+      const weeklyLimitUsd = (acc.weeklyStartEquity * cfg.maxWeeklyLossPct) / 100;
+      if (weeklyLimitUsd > 0 && acc.weeklyPnlUsd <= -weeklyLimitUsd) {
+        serverRiskViolations.push(`WEEKLY_LOSS_LIMIT: Đã chạm giới hạn lỗ tuần (-${cfg.maxWeeklyLossPct}%).`);
       }
       const currentDdPct = acc.peakEquity > 0 ? ((acc.peakEquity - acc.equity) / acc.peakEquity) * 100 : 0;
       if (currentDdPct >= cfg.maxDrawdownPct) {
@@ -824,6 +845,15 @@ export function createQuantServerApp(options?: {
         const mHealth = marketHub.getAllHealth()[venue];
         if (mHealth.status === 'STALE' || mHealth.status === 'DISCONNECTED') {
           serverRiskViolations.push(`DATA_STALE: Nguồn giá ${venue} đang ở trạng thái ${mHealth.status}.`);
+        }
+        const liveSnap = marketHub.getSnapshot(venue);
+        if (liveSnap && liveSnap.bestBid && liveSnap.bestAsk && liveSnap.bestBid > 0) {
+          const liveSpreadBps = ((liveSnap.bestAsk - liveSnap.bestBid) / liveSnap.bestBid) * 10000;
+          if (liveSnap.bestBid >= liveSnap.bestAsk || liveSpreadBps > cfg.maxSpreadBps * 2.5) {
+            serverRiskViolations.push(
+              `SPREAD_ANOMALY: Spread thị trường (${liveSpreadBps.toFixed(1)} bps) bất thường — tạm khóa mở lệnh mới.`,
+            );
+          }
         }
       }
     } else if (feedsEnabled && (mode === 'TESTNET' || mode === 'LIVE')) {

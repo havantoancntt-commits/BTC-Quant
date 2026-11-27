@@ -219,15 +219,34 @@ export class QuantRepository {
     }
   }
 
-  public backupTo(destinationPath: string): { ok: boolean; path: string } {
-    const dir = path.dirname(destinationPath);
-    fs.mkdirSync(dir, { recursive: true });
-    if (fs.existsSync(destinationPath)) {
-      fs.unlinkSync(destinationPath);
+  public backupTo(destinationPath: string, allowedBaseDir?: string): { ok: boolean; path: string } {
+    if (!destinationPath || destinationPath.includes('\0')) {
+      throw new Error('Invalid backup destination path.');
     }
-    const escaped = destinationPath.replace(/'/g, "''");
+    const resolvedDest = path.resolve(destinationPath);
+    if (allowedBaseDir) {
+      const baseResolved = path.resolve(allowedBaseDir);
+      if (!resolvedDest.startsWith(baseResolved + path.sep)) {
+        throw new Error('Backup path escapes allowed directory boundary.');
+      }
+    } else {
+      const dataBase = path.resolve(process.cwd(), 'data');
+      const tmpBase = path.resolve(process.env.TMPDIR || '/tmp');
+      const insideData = resolvedDest.startsWith(dataBase + path.sep);
+      const insideTmp = resolvedDest.startsWith(tmpBase + path.sep);
+      if (!insideData && !insideTmp) {
+        throw new Error('Backup path must reside inside ./data or system temp directory.');
+      }
+    }
+
+    const dir = path.dirname(resolvedDest);
+    fs.mkdirSync(dir, { recursive: true });
+    if (fs.existsSync(resolvedDest)) {
+      fs.unlinkSync(resolvedDest);
+    }
+    const escaped = resolvedDest.replace(/'/g, "''");
     this.db.exec(`VACUUM INTO '${escaped}';`);
-    return { ok: true, path: destinationPath };
+    return { ok: true, path: resolvedDest };
   }
 
   public ping(): boolean {

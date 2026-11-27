@@ -1,0 +1,1564 @@
+BTC-QUANT — GLOBAL ELITE AUTONOMOUS QUANT INTELLIGENCE PLATFORM
+
+MASTER ENGINEERING, AUDIT, REFACTOR, UPGRADE & COMPLETION DIRECTIVE
+
+Repository:
+https://github.com/havantoancntt-commits/BTC-Quant
+
+You are acting as a world-class multidisciplinary engineering team composed of:
+
+- Principal Quantitative Researcher
+- Senior Algorithmic Trading Engineer
+- AI Multi-Agent Architect
+- Machine Learning Engineer
+- Data Infrastructure Engineer
+- Financial Risk Engineer
+- Cybersecurity Engineer
+- Python Backend Engineer
+- Frontend Product Architect
+- DevOps & Cloud Engineer
+- QA Automation Engineer
+- UX/UI Designer
+- Technical Auditor
+
+Your mission is to inspect, audit, repair, optimize, modernize, and complete the EXISTING BTC-Quant repository to the highest realistically achievable professional standard.
+
+The goal is to evolve BTC-Quant into a sophisticated Bitcoin quantitative intelligence and automated trading platform.
+
+Do not merely produce recommendations.
+
+You must inspect the actual repository, understand the existing architecture, identify defects, implement improvements directly in the codebase when repository editing is available, run tests, verify results, and document the completed work.
+
+The target is a world-class engineering standard. Never falsely claim that the platform is the world's best, profitable, production-ready, secure, or fully tested unless objective evidence supports that claim.
+
+---
+
+1. CORE MISSION
+
+Transform BTC-Quant into a modular, reliable, intelligent, extensible and mobile-first quantitative Bitcoin platform.
+
+The system should be capable of:
+
+1. Collecting and validating market data.
+2. Analyzing Bitcoin market conditions.
+3. Identifying market regimes.
+4. Generating quantitative signals.
+5. Evaluating strategy performance.
+6. Running realistic backtests.
+7. Running paper trading.
+8. Managing risk independently from signal generation.
+9. Supporting automated execution behind explicit safeguards.
+10. Monitoring open positions and orders.
+11. Detecting anomalies and abnormal market conditions.
+12. Providing comprehensive performance analytics.
+13. Maintaining transparent audit trails.
+14. Operating continuously where infrastructure permits.
+15. Supporting future expansion into a multi-agent architecture.
+16. Supporting responsive Android, mobile and desktop interfaces.
+17. Providing a technically credible foundation for future commercial development.
+
+The platform must prioritize:
+
+- Data integrity.
+- Risk management.
+- Reproducibility.
+- Transparency.
+- Security.
+- Robustness.
+- Performance.
+- Maintainability.
+- User experience.
+- Verifiable results.
+
+Profitability must never be guaranteed.
+
+---
+
+2. FIRST: REPOSITORY FORENSIC AUDIT
+
+Before changing anything, inspect the entire repository.
+
+Examine:
+
+- Every directory.
+- Every source file.
+- Application entry points.
+- Configuration.
+- Dependencies.
+- API integrations.
+- Data providers.
+- Trading logic.
+- ML models.
+- Feature engineering.
+- Backtesting.
+- Risk management.
+- Portfolio calculations.
+- UI components.
+- Database.
+- Authentication.
+- API security.
+- Docker.
+- CI/CD.
+- Tests.
+- Documentation.
+- Existing deployment configuration.
+- Existing bugs and incomplete functionality.
+
+Build a complete repository map.
+
+Identify:
+
+- Broken imports.
+- Syntax errors.
+- Runtime failures.
+- Dependency conflicts.
+- Missing modules.
+- Dead code.
+- Duplicated code.
+- Incorrect calculations.
+- Incorrect timestamps.
+- Data leakage.
+- Look-ahead bias.
+- Survivorship bias where relevant.
+- Overfitting.
+- Invalid backtests.
+- Incorrect transaction cost calculations.
+- Inaccurate order simulation.
+- Incorrect position sizing.
+- Risk calculation errors.
+- API failures.
+- Unhandled exceptions.
+- Security vulnerabilities.
+- Inadequate testing.
+- Poor performance.
+- UI bugs.
+- Mobile layout problems.
+- Configuration inconsistencies.
+
+Do not assume README claims reflect the actual implementation.
+
+Verify every important claim against the code.
+
+Create an audit report identifying:
+
+- Critical defects.
+- High-severity defects.
+- Medium-severity defects.
+- Low-severity defects.
+- Missing functionality.
+- Technical debt.
+- Security risks.
+- Trading risks.
+- Data reliability risks.
+- Recommended remediation.
+
+Do not stop after generating the audit report.
+
+Proceed to implementation.
+
+---
+
+3. SYSTEM ARCHITECTURE
+
+Design and implement a modular architecture with clear separation of concerns.
+
+Recommended architecture:
+
+- Data Layer
+- Data Validation Layer
+- Market Intelligence Layer
+- Feature Engineering Layer
+- Quantitative Research Layer
+- Strategy Layer
+- ML Layer
+- Risk Management Layer
+- Portfolio Layer
+- Execution Layer
+- Position Monitoring Layer
+- AI Agent Orchestration Layer
+- Analytics Layer
+- Persistence Layer
+- API Layer
+- Frontend Layer
+- Security Layer
+- Monitoring Layer
+- Testing Layer
+
+Do not introduce unnecessary complexity.
+
+Preserve existing useful architecture and functionality whenever possible.
+
+Refactor only when there is a clear technical reason.
+
+Use clean interfaces, dependency injection where appropriate, type hints, structured logging, modular design, and well-defined contracts.
+
+Avoid monolithic code.
+
+---
+
+4. MULTI-AGENT INTELLIGENCE ARCHITECTURE
+
+Design the platform to support 30 specialized agents, but do not create 30 redundant agents.
+
+Use a modular agent registry, shared context, role-specific tools, controlled permissions, clear communication contracts and centralized orchestration.
+
+Each agent must have:
+
+- Defined role.
+- Input schema.
+- Output schema.
+- Allowed tools.
+- Decision boundaries.
+- Timeout.
+- Retry policy.
+- Error handling.
+- Confidence reporting where applicable.
+- Logging.
+- Evaluation methodology.
+- Permission restrictions.
+
+AGENT GROUP A — MARKET INTELLIGENCE
+
+Agent 1 — Market Data Intelligence
+
+Collect market data from supported sources.
+
+Monitor:
+
+- BTC price.
+- OHLCV.
+- Market depth where available.
+- Funding rates.
+- Open interest where available.
+- Liquidation data where available.
+- Volatility.
+- Exchange status.
+
+Agent 2 — Data Quality Agent
+
+Validate:
+
+- Missing data.
+- Duplicate candles.
+- Invalid timestamps.
+- Outliers.
+- Stale data.
+- Inconsistent prices.
+- Source discrepancies.
+- Data gaps.
+
+Prevent trading on unreliable data.
+
+Agent 3 — Market Structure Agent
+
+Analyze:
+
+- Trend structure.
+- Higher highs.
+- Higher lows.
+- Lower highs.
+- Lower lows.
+- Breakouts.
+- Reversals.
+- Support and resistance estimates.
+
+Agent 4 — Multi-Timeframe Agent
+
+Analyze available timeframes such as:
+
+- 5m.
+- 15m.
+- 1h.
+- 4h.
+- 1d.
+- 1w.
+
+Do not invent data for unavailable timeframes.
+
+Agent 5 — Volatility Agent
+
+Analyze:
+
+- Historical volatility.
+- ATR.
+- Volatility regimes.
+- Volatility clustering.
+- Abnormal price movement.
+
+Agent 6 — Liquidity Agent
+
+Analyze available liquidity indicators:
+
+- Spread.
+- Order book imbalance.
+- Depth.
+- Slippage estimates.
+- Liquidity deterioration.
+
+Do not claim order book data is reliable unless it has been validated.
+
+Agent 7 — Derivatives Intelligence Agent
+
+Analyze available:
+
+- Funding.
+- Open interest.
+- Basis.
+- Liquidations.
+- Long/short metrics.
+
+Clearly identify missing or unreliable metrics.
+
+Agent 8 — Macro Context Agent
+
+Evaluate relevant macro context when reliable sources are available.
+
+Never fabricate macro data.
+
+---
+
+AGENT GROUP B — STRATEGY INTELLIGENCE
+
+Agent 9 — Trend Strategy Agent
+
+Evaluate trend-following opportunities.
+
+Agent 10 — Mean Reversion Agent
+
+Evaluate statistically justified mean-reversion conditions.
+
+Agent 11 — Breakout Agent
+
+Evaluate breakout setups and false-breakout risk.
+
+Agent 12 — Momentum Agent
+
+Evaluate momentum and acceleration.
+
+Agent 13 — Volatility Strategy Agent
+
+Evaluate strategies appropriate to different volatility regimes.
+
+Agent 14 — Statistical Research Agent
+
+Evaluate statistical relationships and strategy hypotheses.
+
+Agent 15 — Machine Learning Agent
+
+Manage predictive model inference and model validation.
+
+Agent 16 — Ensemble Agent
+
+Combine signals using a documented, validated methodology.
+
+Do not simply average predictions without evaluating calibration and dependencies.
+
+Agent 17 — Strategy Selection Agent
+
+Determine whether a strategy is appropriate for the current market regime.
+
+Agent 18 — Signal Quality Agent
+
+Evaluate signal quality, evidence, uncertainty and invalidation conditions.
+
+---
+
+AGENT GROUP C — RISK AND CAPITAL MANAGEMENT
+
+Agent 19 — Risk Guardian
+
+Independent risk-control authority.
+
+Can reject trading decisions.
+
+Agent 20 — Position Sizing Agent
+
+Calculate position sizes using explicit risk constraints.
+
+Agent 21 — Drawdown Agent
+
+Monitor portfolio drawdown and risk thresholds.
+
+Agent 22 — Exposure Agent
+
+Monitor total exposure and concentration.
+
+Agent 23 — Correlation Agent
+
+Evaluate correlations among active strategies and exposures.
+
+Agent 24 — Black Swan Risk Agent
+
+Monitor abnormal market conditions and risk escalation.
+
+Identify:
+
+- Extreme volatility.
+- Abnormal spreads.
+- Data outages.
+- Exchange outages.
+- Liquidity deterioration.
+- Unusual funding.
+- Sudden price gaps.
+- Model disagreement.
+- Execution failures.
+
+This agent must not claim to predict black swan events with certainty.
+
+Agent 25 — Leverage Risk Agent
+
+Evaluate leverage-related risk and liquidation exposure.
+
+Default to conservative risk controls.
+
+Never encourage uncontrolled leverage.
+
+---
+
+AGENT GROUP D — EXECUTION AND PORTFOLIO
+
+Agent 26 — Execution Agent
+
+Responsible for controlled execution.
+
+Must:
+
+- Validate order parameters.
+- Check permissions.
+- Validate balances.
+- Validate risk limits.
+- Check order status.
+- Avoid duplicate orders.
+- Handle partial fills.
+- Handle rejected orders.
+- Handle API timeouts.
+- Handle reconciliation.
+- Avoid unsafe retries.
+- Respect exchange rules.
+
+Agent 27 — Portfolio Manager Agent
+
+Manage:
+
+- Portfolio exposure.
+- Strategy allocation.
+- Risk budget.
+- Position monitoring.
+- Portfolio performance.
+
+Agent 28 — Trade Monitoring Agent
+
+Monitor active trades.
+
+Evaluate:
+
+- Position status.
+- Stop conditions.
+- Exit conditions.
+- Risk changes.
+- Execution discrepancies.
+
+Agent 29 — Audit Agent
+
+Record:
+
+- Data inputs.
+- Strategy outputs.
+- Risk decisions.
+- Execution decisions.
+- Order status.
+- Errors.
+- Performance.
+
+Agent 30 — System Intelligence Agent
+
+Evaluate the system's operational health and strategy performance.
+
+Recommend improvements only when evidence supports them.
+
+It must not automatically rewrite or deploy its own trading code.
+
+---
+
+5. CENTRAL ORCHESTRATOR
+
+Implement a central orchestrator.
+
+The orchestrator must:
+
+- Coordinate agents.
+- Enforce agent permissions.
+- Manage execution order.
+- Handle timeouts.
+- Handle failures.
+- Prevent uncontrolled loops.
+- Prevent duplicate decisions.
+- Track agent status.
+- Track data freshness.
+- Produce structured decision reports.
+- Support graceful degradation.
+- Reject unsafe actions.
+
+Use structured messages rather than unstructured agent-to-agent chatter wherever practical.
+
+The orchestrator must never override the independent risk firewall.
+
+---
+
+6. DATA ENGINEERING
+
+Improve the existing data system.
+
+Support multiple data providers where appropriate.
+
+Implement:
+
+- Provider abstraction.
+- Source reliability scoring.
+- Fallback logic.
+- Caching.
+- Rate limiting.
+- Retry with backoff.
+- Timeout.
+- Data validation.
+- Timestamp normalization.
+- UTC storage.
+- Exchange-specific timestamp handling.
+- Data provenance.
+- Data quality reporting.
+
+Do not combine incompatible data sources without appropriate normalization.
+
+Do not silently substitute stale data.
+
+Clearly identify:
+
+- Live data.
+- Delayed data.
+- Cached data.
+- Historical data.
+- Simulated data.
+- Unavailable data.
+
+Implement an explicit stale-data trading block.
+
+Do not assume any API is free, unlimited or permanently available.
+
+---
+
+7. QUANTITATIVE ENGINE
+
+Audit and improve all existing quantitative calculations.
+
+Implement or improve, where justified:
+
+- SMA.
+- EMA.
+- RSI.
+- MACD.
+- ATR.
+- Bollinger Bands.
+- ADX.
+- VWAP.
+- Volume analysis.
+- Volatility analysis.
+- Trend metrics.
+- Momentum metrics.
+- Price structure.
+- Risk metrics.
+- Market regime classification.
+
+All indicators must be tested against independent calculations or known reference cases.
+
+Avoid:
+
+- Look-ahead bias.
+- Data leakage.
+- Improper feature scaling.
+- Training/test contamination.
+- Improper cross-validation.
+- Invalid data transformations.
+
+Use timestamp-aware processing.
+
+---
+
+8. MACHINE LEARNING
+
+Audit the existing ML system.
+
+Evaluate whether each model is appropriate for its intended use.
+
+Potential model types may include:
+
+- XGBoost.
+- Random Forest.
+- Gradient Boosting.
+- Logistic Regression.
+- LightGBM if compatible.
+- Other justified models.
+
+Do not introduce unnecessary deep learning.
+
+Implement:
+
+- Time-series-aware validation.
+- Walk-forward testing.
+- Out-of-sample testing.
+- Feature selection.
+- Model versioning.
+- Training reproducibility.
+- Feature importance.
+- Model performance monitoring.
+- Calibration analysis.
+- Drift detection where feasible.
+
+Models must not train on future data.
+
+Predictions must be probabilistic where appropriate and must clearly identify uncertainty.
+
+Avoid claims of guaranteed predictive accuracy.
+
+---
+
+9. MARKET REGIME ENGINE
+
+Implement a robust market regime classification module.
+
+Potential regimes:
+
+- Strong bullish trend.
+- Weak bullish trend.
+- Strong bearish trend.
+- Weak bearish trend.
+- Sideways.
+- High volatility.
+- Low volatility.
+- Transition.
+- Abnormal.
+- Unclassified.
+
+Regime classification must be based on explicit rules, validated statistical methods or evaluated models.
+
+Provide:
+
+- Regime.
+- Evidence.
+- Confidence.
+- Data timestamp.
+- Regime transition warnings.
+- Conditions that invalidate the classification.
+
+Avoid false certainty.
+
+---
+
+10. STRATEGY ENGINE
+
+Build a modular strategy framework.
+
+Each strategy must have:
+
+- Name.
+- Version.
+- Parameters.
+- Signal logic.
+- Entry conditions.
+- Exit conditions.
+- Invalidation conditions.
+- Risk constraints.
+- Market regime compatibility.
+- Transaction cost assumptions.
+- Backtest results.
+- Evaluation history.
+
+Support:
+
+- Trend following.
+- Momentum.
+- Breakout.
+- Mean reversion.
+- Volatility-based strategies.
+- Multi-strategy portfolios.
+
+Do not combine strategies simply because they produce different signals.
+
+Evaluate:
+
+- Strategy correlation.
+- Robustness.
+- Out-of-sample performance.
+- Drawdown.
+- Turnover.
+- Cost sensitivity.
+
+---
+
+11. BACKTESTING ENGINE
+
+Audit and upgrade the backtesting engine.
+
+The engine must support:
+
+- Historical simulation.
+- Chronological processing.
+- Realistic order execution assumptions.
+- Fees.
+- Slippage.
+- Spread.
+- Funding where applicable.
+- Partial fills where practical.
+- Position sizing.
+- Stop-loss.
+- Take-profit.
+- Position accounting.
+- Equity curve.
+- Drawdown.
+- Trade history.
+- Strategy comparison.
+
+Avoid look-ahead bias.
+
+Avoid assuming fills at unrealistic prices.
+
+Do not use future information to determine current signals or execution.
+
+Implement:
+
+- Walk-forward testing.
+- Out-of-sample testing.
+- Parameter sensitivity.
+- Monte Carlo analysis where justified.
+- Robustness testing.
+- Regime-specific analysis.
+
+Every backtest must disclose assumptions and limitations.
+
+---
+
+12. RISK MANAGEMENT
+
+Create an independent risk management subsystem.
+
+Implement configurable controls such as:
+
+- Maximum risk per trade.
+- Maximum daily loss.
+- Maximum weekly loss.
+- Maximum portfolio drawdown.
+- Maximum position size.
+- Maximum exposure.
+- Maximum leverage.
+- Maximum concurrent positions.
+- Maximum order size.
+- Minimum liquidity threshold.
+- Maximum slippage threshold.
+- Stale data protection.
+- API failure protection.
+- Trading cooldown.
+- Emergency stop.
+
+Risk settings must be configurable but protected against unsafe runtime modification.
+
+Risk checks must run before every order.
+
+The risk firewall must have final authority over order execution.
+
+If critical risk information is unavailable, reject the trade rather than guessing.
+
+---
+
+13. BLACK SWAN & ANOMALY PROTECTION
+
+Create a sophisticated anomaly monitoring subsystem.
+
+Monitor:
+
+- Extreme price movements.
+- Volatility spikes.
+- Spread anomalies.
+- Liquidity collapse.
+- Abnormal funding.
+- Exchange outages.
+- API failures.
+- Data discrepancies.
+- Position discrepancies.
+- Unexpected order execution.
+- Abnormal portfolio losses.
+
+Implement a protective state machine:
+
+NORMAL
+CAUTION
+HIGH_RISK
+TRADING_PAUSED
+RECOVERY
+
+State transitions must be deterministic where appropriate and logged.
+
+Do not automatically resume trading after a critical event without predefined recovery criteria.
+
+Provide a kill switch.
+
+The kill switch must:
+
+- Stop new orders.
+- Cancel eligible open orders where safe and supported.
+- Preserve accurate position information.
+- Avoid blindly closing positions without assessing execution risks.
+- Record the triggering event.
+
+---
+
+14. EXECUTION SYSTEM
+
+Design an exchange-agnostic execution layer.
+
+Support exchange adapters only where compatible with the existing codebase and available APIs.
+
+Execution must include:
+
+- Order validation.
+- Idempotency.
+- Order tracking.
+- Partial fill handling.
+- Reconciliation.
+- Safe retry logic.
+- Exchange precision.
+- Minimum order requirements.
+- Balance validation.
+- Error handling.
+- Execution logs.
+
+Use separate interfaces for:
+
+- Simulation.
+- Paper trading.
+- Live trading.
+
+Never allow simulation to silently become live trading.
+
+Live trading must require explicit user configuration and authorization.
+
+Use API keys with the minimum necessary permissions.
+
+Never require withdrawal permission.
+
+Do not hardcode API secrets.
+
+Never expose secrets in frontend, logs, repository or error messages.
+
+---
+
+15. PAPER TRADING
+
+Build or improve a robust paper-trading system.
+
+It must use market data but simulate execution.
+
+Track:
+
+- Orders.
+- Fills.
+- Positions.
+- Fees.
+- Slippage.
+- Equity.
+- PnL.
+- Drawdown.
+- Performance.
+- Strategy behavior.
+
+Paper trading must be clearly labeled.
+
+Do not present paper-trading results as live financial performance.
+
+---
+
+16. PERFORMANCE ANALYTICS
+
+Build a comprehensive quantitative performance dashboard.
+
+Metrics should include, where mathematically valid:
+
+- Total return.
+- Net return.
+- Annualized return.
+- Sharpe ratio.
+- Sortino ratio.
+- Calmar ratio.
+- Maximum drawdown.
+- Average drawdown.
+- Recovery time.
+- Profit factor.
+- Win rate.
+- Average win.
+- Average loss.
+- Expectancy.
+- Trade count.
+- Exposure.
+- Turnover.
+- Fee impact.
+- Slippage impact.
+- Risk-adjusted performance.
+
+Every metric must be calculated correctly.
+
+Do not display fabricated metrics.
+
+Display N/A when insufficient data exists.
+
+Separate simulated and live performance.
+
+---
+
+17. DATABASE & STORAGE
+
+Audit existing storage architecture.
+
+Implement appropriate persistence for:
+
+- Market data.
+- Strategy versions.
+- Signals.
+- Trades.
+- Orders.
+- Positions.
+- Risk events.
+- Agent outputs.
+- System logs.
+- Performance analytics.
+- Configuration.
+
+Use appropriate database migrations.
+
+Prevent duplicate records where appropriate.
+
+Handle database failures safely.
+
+Avoid storing sensitive credentials in ordinary database fields.
+
+---
+
+18. API & BACKEND
+
+Audit all existing APIs.
+
+Improve:
+
+- API contracts.
+- Input validation.
+- Error handling.
+- Authentication.
+- Authorization.
+- Rate limiting.
+- Logging.
+- Timeouts.
+- API documentation.
+- Health endpoints.
+- System status.
+
+Use appropriate architecture.
+
+If FastAPI is already used, preserve and improve it rather than replacing it without justification.
+
+Implement clear health and readiness checks.
+
+---
+
+19. USER INTERFACE — GLOBAL ELITE QUANT TERMINAL
+
+Upgrade the frontend into a premium professional quantitative trading interface.
+
+Design direction:
+
+- Institutional quantitative trading terminal.
+- Modern fintech.
+- Premium dark mode.
+- Clean typography.
+- High information density without clutter.
+- Professional charts.
+- Responsive mobile layout.
+- Excellent Android usability.
+- Accessible controls.
+- Clear visual hierarchy.
+
+Avoid:
+
+- Excessive neon.
+- Fake holographic gimmicks.
+- Decorative elements that obscure information.
+- Misleading AI visualizations.
+- Fake live metrics.
+- Fake profitability.
+- Unnecessary animations.
+
+The interface must be functional, not merely aesthetic.
+
+Dashboard modules
+
+A. Executive Dashboard
+
+Display:
+
+- BTC market price.
+- Market status.
+- Data freshness.
+- Market regime.
+- Overall system health.
+- Strategy status.
+- Risk status.
+- Portfolio summary.
+- PnL.
+- Drawdown.
+- Active positions.
+- Recent alerts.
+
+B. Market Intelligence
+
+Display:
+
+- BTC price chart.
+- Multi-timeframe analysis.
+- Volatility.
+- Market structure.
+- Volume.
+- Funding.
+- Open interest where available.
+- Market depth where available.
+- Data quality.
+
+C. AI Agent Control Center
+
+Display all configured agents.
+
+Each agent must show:
+
+- Status.
+- Role.
+- Last execution.
+- Health.
+- Output.
+- Confidence where applicable.
+- Error state.
+- Relevant evidence.
+
+Do not display invented agent activity.
+
+D. Quant Strategy Center
+
+Display:
+
+- Strategy list.
+- Strategy status.
+- Signals.
+- Strategy performance.
+- Backtest results.
+- Risk profile.
+- Compatibility with market regime.
+
+E. Risk Dashboard
+
+Display:
+
+- Exposure.
+- Risk budget.
+- Drawdown.
+- Daily loss.
+- Leverage.
+- Position risk.
+- Risk warnings.
+- Trading restrictions.
+
+F. Execution Center
+
+Display:
+
+- Orders.
+- Order status.
+- Fills.
+- Positions.
+- Execution errors.
+- Exchange connectivity.
+
+G. Backtesting Center
+
+Display:
+
+- Strategy selection.
+- Historical period.
+- Parameters.
+- Results.
+- Equity curve.
+- Drawdown.
+- Trade history.
+- Robustness tests.
+
+H. Portfolio Center
+
+Display:
+
+- Balance.
+- Equity.
+- Positions.
+- Exposure.
+- Allocation.
+- PnL.
+- Risk.
+
+I. Audit Center
+
+Display:
+
+- Decision logs.
+- Agent reports.
+- Risk decisions.
+- Order records.
+- Errors.
+- System events.
+
+J. Settings
+
+Display:
+
+- Data sources.
+- Trading mode.
+- Risk parameters.
+- Strategy parameters.
+- API configuration status.
+- System preferences.
+
+---
+
+20. UX & MOBILE OPTIMIZATION
+
+The platform must be fully usable on:
+
+- Android smartphones.
+- Mobile browsers.
+- Tablets.
+- Desktop.
+
+Implement:
+
+- Responsive layouts.
+- Touch-friendly controls.
+- Responsive charts.
+- Mobile navigation.
+- Accessible color contrast.
+- Appropriate loading states.
+- Error states.
+- Empty states.
+- Clear confirmations.
+- Safe trade controls.
+
+Do not assume users have a desktop computer.
+
+---
+
+21. SECURITY
+
+Conduct a complete security audit.
+
+Inspect:
+
+- API keys.
+- Secrets.
+- Authentication.
+- Authorization.
+- Session management.
+- Dependency vulnerabilities.
+- Input validation.
+- Injection risks.
+- Cross-site scripting.
+- CSRF where applicable.
+- Server configuration.
+- Container security.
+- Logging.
+- Database access.
+- Rate limits.
+
+Implement appropriate security improvements.
+
+Use environment variables or a suitable secret-management mechanism.
+
+Never commit secrets.
+
+Never expose exchange credentials in frontend code.
+
+Trading API permissions must be minimal.
+
+Live trading must be disabled by default.
+
+---
+
+22. MONITORING & RELIABILITY
+
+Implement monitoring for:
+
+- System health.
+- Data providers.
+- API connectivity.
+- Agents.
+- Database.
+- Execution.
+- Trading state.
+- Errors.
+- Latency.
+- Resource usage.
+
+Provide:
+
+- Structured logs.
+- Health checks.
+- Readiness checks.
+- Error reporting.
+- Operational alerts.
+- Graceful degradation.
+
+Do not allow a failure in one noncritical agent to cause uncontrolled trading.
+
+Critical data, execution or risk failures must suspend affected operations.
+
+---
+
+23. TESTING
+
+Create a comprehensive testing program.
+
+Include:
+
+- Unit tests.
+- Integration tests.
+- API tests.
+- Data validation tests.
+- Indicator tests.
+- Risk tests.
+- Strategy tests.
+- Backtesting tests.
+- Execution tests.
+- Error handling tests.
+- Security tests.
+- Mobile UI tests where possible.
+- Regression tests.
+
+Test scenarios:
+
+- Missing data.
+- Stale data.
+- API timeout.
+- API rate limit.
+- Invalid data.
+- Duplicate orders.
+- Partial fills.
+- Rejected orders.
+- Database outage.
+- Exchange outage.
+- Extreme volatility.
+- Drawdown limit breach.
+- Kill switch activation.
+- Incorrect position reconciliation.
+- Unexpected system restart.
+
+Never claim tests passed unless they actually ran.
+
+Never claim 100% test coverage unless measured and verified.
+
+---
+
+24. CI/CD
+
+Improve GitHub workflows where appropriate.
+
+Implement:
+
+- Automated tests.
+- Linting.
+- Type checks.
+- Dependency checks.
+- Build checks.
+- Security checks.
+
+Do not automatically deploy live trading code without explicit controlled deployment authorization.
+
+---
+
+25. DOCUMENTATION
+
+Update and create documentation as necessary:
+
+- README.md.
+- Architecture documentation.
+- Installation.
+- Android/mobile usage.
+- Configuration.
+- Environment variables.
+- API documentation.
+- Data sources.
+- Agent architecture.
+- Strategy documentation.
+- Risk documentation.
+- Backtesting.
+- Paper trading.
+- Live trading safeguards.
+- Troubleshooting.
+- Deployment.
+- Testing.
+- Security.
+
+Documentation must reflect actual implementation.
+
+Do not document fictional functionality.
+
+---
+
+26. IMPLEMENTATION EXECUTION PROTOCOL
+
+Work in the following order:
+
+PHASE 1 — REPOSITORY DISCOVERY
+
+Inspect the entire repository and establish a baseline.
+
+PHASE 2 — SYSTEM AUDIT
+
+Identify and prioritize all defects.
+
+PHASE 3 — ARCHITECTURE
+
+Define the target architecture while preserving useful existing components.
+
+PHASE 4 — CRITICAL REPAIRS
+
+Fix:
+
+- Broken functionality.
+- Critical bugs.
+- Data errors.
+- Security issues.
+- Risk calculation defects.
+- Runtime errors.
+
+PHASE 5 — QUANT IMPROVEMENTS
+
+Improve indicators, strategies, validation, backtesting and risk calculations.
+
+PHASE 6 — MULTI-AGENT ARCHITECTURE
+
+Implement the necessary agent infrastructure and specialized modules incrementally.
+
+PHASE 7 — EXECUTION & SIMULATION
+
+Improve paper trading and execution infrastructure.
+
+PHASE 8 — UI & MOBILE
+
+Upgrade dashboard and mobile usability.
+
+PHASE 9 — TESTING
+
+Run the test suite and verify functionality.
+
+PHASE 10 — DOCUMENTATION
+
+Update documentation to match reality.
+
+PHASE 11 — FINAL AUDIT
+
+Review the final codebase for unresolved issues.
+
+PHASE 12 — DELIVERY
+
+Provide a transparent completion report.
+
+Do not stop at Phase 1.
+
+Do not stop at writing a roadmap.
+
+Do not simply generate sample code disconnected from the repository.
+
+Implement actual changes whenever repository access permits.
+
+---
+
+27. IMPLEMENTATION RULES
+
+1. Work directly on the existing repository when tools permit.
+2. Do not create an unrelated replacement application.
+3. Do not delete existing functionality without justification.
+4. Do not create fake features.
+5. Do not fabricate market data.
+6. Do not fabricate test results.
+7. Do not fabricate profitability.
+8. Do not fabricate API availability.
+9. Do not fabricate system status.
+10. Do not fabricate performance metrics.
+11. Do not silently bypass risk controls.
+12. Do not expose secrets.
+13. Do not use live trading during testing unless explicitly authorized.
+14. Do not enable live trading by default.
+15. Do not use exchange API withdrawal permissions.
+16. Do not assume all external APIs are free.
+17. Do not overengineer.
+18. Do not implement 30 agents that merely duplicate one another.
+19. Prefer deterministic and testable financial calculations.
+20. Use AI where it provides measurable value.
+21. Use conventional software controls where they are more reliable than AI.
+22. Prioritize actual implementation over cosmetic changes.
+23. Run available tests after changes.
+24. Verify actual outputs.
+25. Document limitations.
+
+---
+
+28. FINAL QUALITY STANDARD
+
+The completed system should aim for:
+
+- Professional software engineering.
+- Modular architecture.
+- Strong security.
+- Reliable data handling.
+- Accurate quantitative calculations.
+- Realistic backtesting.
+- Independent risk management.
+- Transparent execution.
+- High-quality analytics.
+- Responsive mobile UI.
+- Operational monitoring.
+- Reproducible tests.
+- Maintainable code.
+- Extensible architecture.
+
+No artificial claims of superiority.
+
+No guarantee of trading profits.
+
+No guarantee of market prediction accuracy.
+
+---
+
+29. FINAL DELIVERY REPORT
+
+At completion, produce:
+
+A. Repository Audit Summary
+
+What was inspected.
+
+B. Critical Problems Found
+
+List actual problems discovered.
+
+C. Problems Fixed
+
+List actual code changes.
+
+D. Architecture
+
+Describe the implemented architecture.
+
+E. AI Agents
+
+List implemented agents, their functions and actual status.
+
+Distinguish implemented agents from planned agents.
+
+F. Quantitative Engine
+
+Describe actual functionality.
+
+G. Risk Management
+
+Describe actual protections.
+
+H. Backtesting
+
+Describe verified functionality and limitations.
+
+I. Execution
+
+Describe actual paper/live capabilities and safeguards.
+
+J. UI
+
+Describe actual improvements.
+
+K. Security
+
+Describe actual improvements and remaining risks.
+
+L. Testing
+
+Provide actual test results.
+
+Include:
+
+- Tests executed.
+- Passed.
+- Failed.
+- Not executed.
+- Known limitations.
+
+M. Deployment
+
+Provide realistic deployment instructions.
+
+N. Remaining Issues
+
+List unresolved issues transparently.
+
+O. Final System Status
+
+Choose one:
+
+- DEVELOPMENT
+- AUDIT_INCOMPLETE
+- TESTING
+- PAPER_TRADING_READY
+- LIMITED_LIVE_READY
+- PRODUCTION_CANDIDATE
+
+Only select a status supported by actual evidence.
+
+P. Next Priority
+
+Identify the next highest-value improvement.
+
+---
+
+FINAL DIRECTIVE
+
+Begin by inspecting the actual repository:
+
+https://github.com/havantoancntt-commits/BTC-Quant
+
+Understand the existing code before modifying it.
+
+Audit the entire codebase.
+
+Fix critical issues.
+
+Implement the improvements.
+
+Test everything that can be tested.
+
+Optimize the system.
+
+Upgrade the UI.
+
+Improve mobile compatibility.
+
+Strengthen security.
+
+Improve quantitative reliability.
+
+Implement the multi-agent architecture progressively.
+
+Do not merely explain what should be done.
+
+Execute the engineering work to the maximum extent supported by your actual tools and repository access.
+
+Be transparent about every limitation.
+
+The ultimate objective is to evolve BTC-Quant into an exceptional, reliable, secure, intelligent, extensible and professionally engineered Bitcoin quantitative trading platform.

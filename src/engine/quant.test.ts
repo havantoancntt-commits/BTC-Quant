@@ -62,7 +62,18 @@ import {
   runHistoricalBacktest,
   runSimulationBacktest,
 } from './backtestEngine';
-import type { Candle, PendingAutoOrder, Position, TimeframeKey } from './types';
+import { evaluateCrossExchangeRouter } from './smartOrderRouter';
+import { runMonteCarloStressTest } from './monteCarloEngine';
+import { computeMultiTimeframeLiquidationHeatmap } from './liquidationHeatmap';
+import { runWalkForwardAutoCalibrator } from './walkForwardCalibrator';
+import type {
+  Candle,
+  ClosedTrade,
+  ExchangeConnectorStatus,
+  PendingAutoOrder,
+  Position,
+  TimeframeKey,
+} from './types';
 
 function makeBullBreakoutSeries(): Candle[] {
   const base = generateRealisticBTCSeries(80, 90000, 999);
@@ -1992,6 +2003,444 @@ test('Agent Council V4 Intelligence: effectiveWeightsPct sum=100, voteSplitPct s
     'Regime Sentinel must flag low-volume BOS fakeout trap during debate',
   );
 });
+
+test('Exclusive Institutional Engines: Cross-Exchange Smart Order Router (NBBO) & Monte Carlo CVaR Stress-Test', () => {
+  const now = 1_760_000_000_000;
+  const makeConnector = (
+    exchangeId: ExchangeConnectorStatus['exchangeId'],
+    name: string,
+    bid: number,
+    ask: number,
+    latencyMs: number,
+    feedStatus: 'ONLINE' | 'OFFLINE' = 'ONLINE',
+  ): ExchangeConnectorStatus => ({
+    exchangeId,
+    name,
+    tierLabel: 'Tier-1',
+    symbol: 'BTCUSDT',
+    supportsSpot: true,
+    supportsFutures: true,
+    supportsTestnet: true,
+    apiKeyConfigured: false,
+    apiSecretConfigured: false,
+    passphraseRequired: false,
+    passphraseConfigured: false,
+    testnetConfigured: false,
+    liveConfigured: false,
+    testnetModeEnabled: false,
+    authStatus: 'ENV_MISSING',
+    envVarNames: { apiKey: 'K', apiSecret: 'S' },
+    quote: {
+      exchangeId,
+      name,
+      symbol: 'BTCUSDT',
+      price: Number(((bid + ask) / 2).toFixed(2)),
+      bid,
+      ask,
+      spreadBps: Number((((ask - bid) / ((bid + ask) / 2)) * 10000).toFixed(2)),
+      change24hPct: 1.2,
+      volume24hUsd: 1_000_000_000,
+      latencyMs,
+      feedStatus,
+      fetchedAt: now,
+      error: null,
+    },
+  });
+
+  // 1. Cross-exchange arbitrage opportunity (> 20 bps hurdle) & NBBO edge calculation
+  const connectors: ExchangeConnectorStatus[] = [
+    makeConnector('binance', 'Binance', 90000, 90010, 42),
+    makeConnector('bybit', 'Bybit V5', 89920, 89930, 38), // Lowest Ask = 89930
+    makeConnector('okx', 'OKX V5', 90200, 90210, 55), // Highest Bid = 90200 (+270 USD/BTC spread = ~30 bps)
+    makeConnector('kraken', 'Kraken', 0, 0, 999, 'OFFLINE'),
+  ];
+  const arbRouter = evaluateCrossExchangeRouter(connectors, 'binance');
+  assert.equal(arbRouter.onlineCount, 3, 'Offline exchange must be excluded cleanly');
+  assert.equal(arbRouter.bestBuyVenue?.exchangeId, 'bybit');
+  assert.equal(arbRouter.bestSellVenue?.exchangeId, 'okx');
+  assert.equal(arbRouter.buyAdvantageUsd, 80); // 90010 - 89930
+  assert.ok(arbRouter.grossArbBps > 25);
+  assert.ok(arbRouter.netArbBps > 5);
+  assert.equal(arbRouter.status, 'ARB_SIGNAL');
+
+  // Tight synchronized market yields EFFICIENT
+  const tightRouter = evaluateCrossExchangeRouter(
+    [
+      makeConnector('binance', 'Binance', 90000, 90005, 30),
+      makeConnector('bybit', 'Bybit V5', 90002, 90006, 35),
+    ],
+    'binance',
+  );
+  assert.equal(tightRouter.status, 'EFFICIENT');
+
+  // 2. Monte Carlo Stress-Test: insufficient trades returns available=false cleanly
+  const makeTrade = (id: string, pnlUsd: number): ClosedTrade => ({
+    id,
+    side: 'LONG',
+    entryPrice: 90000,
+    exitPrice: 90000 + pnlUsd * 10,
+    sizeBtc: 0.1,
+    grossPnlUsd: pnlUsd + 5,
+    pnlUsd,
+    feesPaidUsd: 5,
+    fundingPaidUsd: 0,
+    slippagePaidUsd: 0,
+    pnlPct: (pnlUsd / 9000) * 100,
+    rMultiple: pnlUsd / 500,
+    holdMinutes: 30,
+    outcome: pnlUsd > 0 ? 'WIN' : 'LOSS',
+    exitReason: pnlUsd > 0 ? 'TP2_TARGET' : 'STOP_LOSS',
+    openedAt: now - 3600_000,
+    closedAt: now,
+    consensusScore: 80,
+    regime: 'Mở rộng Xu hướng Tăng',
+  });
+
+  const emptyMc = runMonteCarloStressTest({
+    trades: [makeTrade('1', 500)],
+    initialCapital: 100000,
+  });
+  assert.equal(emptyMc.available, false);
+
+  // Positive-edge sample vs negative-edge sample, determinism & quantile monotonicity
+  const positiveSample: ClosedTrade[] = [
+    makeTrade('w1', 1200),
+    makeTrade('w2', 950),
+    makeTrade('l1', -500),
+    makeTrade('w3', 1400),
+    makeTrade('w4', 850),
+    makeTrade('l2', -550),
+    makeTrade('w5', 1100),
+  ];
+  const losingSample: ClosedTrade[] = [
+    makeTrade('x1', -1800),
+    makeTrade('x2', -1400),
+    makeTrade('x3', 400),
+    makeTrade('x4', -1600),
+    makeTrade('x5', -1200),
+  ];
+
+  const mc1 = runMonteCarloStressTest({
+    trades: positiveSample,
+    initialCapital: 100000,
+    iterations: 600,
+    horizonTrades: 24,
+    seed: 123456,
+  });
+  const mc2 = runMonteCarloStressTest({
+    trades: positiveSample,
+    initialCapital: 100000,
+    iterations: 600,
+    horizonTrades: 24,
+    seed: 123456,
+  });
+  const mcLose = runMonteCarloStressTest({
+    trades: losingSample,
+    initialCapital: 100000,
+    iterations: 600,
+    horizonTrades: 24,
+    seed: 123456,
+  });
+
+  assert.equal(mc1.available, true);
+  assert.equal(mc1.p50TerminalEquity, mc2.p50TerminalEquity, 'Same seed must be 100% deterministic');
+  assert.equal(mc1.cvar95Usd, mc2.cvar95Usd);
+  assert.ok(mc1.cvar95Usd >= mc1.var95Usd, '95% CVaR expected shortfall must be >= 95% VaR');
+  for (const pt of mc1.fanSeries) {
+    assert.ok(pt.p5 <= pt.p25 && pt.p25 <= pt.p50 && pt.p50 <= pt.p75 && pt.p75 <= pt.p95);
+  }
+  assert.ok(mc1.profitProbabilityPct > mcLose.profitProbabilityPct + 40);
+  assert.ok(mcLose.ruinProbabilityPct > mc1.ruinProbabilityPct);
+  assert.equal(mcLose.survivalRating, 'FRAGILE');
+});
+
+test('Multi-Timeframe Liquidation Heatmap & Liquidity Magnet: cluster structure, Hunt Reclaim, Wick Trap & Council Integration', () => {
+  const series = makeBullBreakoutSeries();
+  const lastPrice = series[series.length - 1].close;
+  const ind = extractIndicators(series, 0.0001);
+
+  // 1. Structural clustering places Short Liq above spot and Long Liq below spot across 4 timeframes
+  const map = computeMultiTimeframeLiquidationHeatmap({
+    candles: series,
+    price: lastPrice,
+    indicators: ind,
+    timeframe: '15m',
+    futuresMetrics: {
+      markPrice: lastPrice,
+      indexPrice: lastPrice,
+      lastFundingRate: -0.00025, // Crowded shorts -> stronger Short Liq above
+      nextFundingTime: null,
+      openInterestBtc: 18500,
+      openInterestUsd: 18500 * lastPrice,
+    },
+  });
+
+  assert.equal(map.sourceKind, 'FUTURES_OI_DEPTH');
+  assert.equal(map.fundingCrowdSkew, 'SHORT_CROWDED');
+  assert.equal(map.clusters.length, 8);
+  assert.equal(map.timeframeMatrix.length, 4);
+  const shortClusters = map.clusters.filter((c) => c.side === 'SHORT_LIQ');
+  const longClusters = map.clusters.filter((c) => c.side === 'LONG_LIQ');
+  assert.equal(shortClusters.length, 4);
+  assert.equal(longClusters.length, 4);
+  assert.ok(shortClusters.every((c) => c.midPrice > lastPrice), 'Short liq clusters must sit above spot');
+  assert.ok(longClusters.every((c) => c.midPrice < lastPrice), 'Long liq clusters must sit below spot');
+  assert.equal(map.clusters.filter((c) => c.isMagnet).length, 1, 'Exactly one primary Liquidity Magnet');
+
+  // 2. Sweep + Reclaim activates HUNT_RECLAIM mode & boosts Liquidity Hunter + Debate alignment
+  const sweepMap = computeMultiTimeframeLiquidationHeatmap({
+    candles: series,
+    price: lastPrice,
+    indicators: {
+      ...ind,
+      sweepSignal: 'BULL_SWEEP',
+      wickRejectionRatio: 0.58,
+    },
+    timeframe: '15m',
+  });
+  assert.equal(sweepMap.tacticalMode, 'HUNT_RECLAIM');
+  const liqHunterSig = evaluateLiquidityHunter(lastPrice, { ...ind, sweepSignal: 'BULL_SWEEP' }, Date.now(), sweepMap);
+  assert.ok(liqHunterSig.riskFlags.includes('MAGNET_RECLAIM_ACTIVE'));
+
+  // 3. Full PipelineCycle outputs populated liquidationMap cleanly
+  const out = runPipelineCycle({
+    cycleId: 77,
+    candles: series,
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    config: DEFAULT_STRATEGY_CONFIG,
+  });
+  assert.ok(out.cycle.liquidationMap);
+  assert.equal(out.cycle.liquidationMap?.timeframeMatrix.length, 4);
+});
+
+test('Walk-Forward Auto-Calibrator & Regime Parameter Drift Monitor: rolling windows, drift detection & OOS weight validation', () => {
+  const shortCandles = generateRealisticBTCSeries(100, 91000, 777);
+  const insuf = runWalkForwardAutoCalibrator({
+    candles: shortCandles,
+    config: DEFAULT_STRATEGY_CONFIG,
+  });
+  assert.equal(insuf.available, false);
+  assert.equal(insuf.driftStatus, 'INSUFFICIENT_DATA');
+
+  const fullCandles = generateRealisticBTCSeries(360, 88400, 20260915, '15m');
+  const r1 = runWalkForwardAutoCalibrator({
+    candles: fullCandles,
+    config: DEFAULT_STRATEGY_CONFIG,
+    windowCount: 4,
+  });
+  const r2 = runWalkForwardAutoCalibrator({
+    candles: fullCandles,
+    config: DEFAULT_STRATEGY_CONFIG,
+    windowCount: 4,
+  });
+
+  assert.equal(r1.available, true);
+  assert.equal(r1.windows.length, 4);
+  assert.equal(r1.candidates.length, 4);
+  assert.equal(r1.expectancySlopeR, r2.expectancySlopeR, 'Walk-Forward calibrator must be 100% deterministic');
+  assert.equal(
+    r1.recommendedCandidate.id,
+    r2.recommendedCandidate.id,
+    'Recommended candidate selection must be deterministic',
+  );
+
+  // Every candidate's 5 agent weights must sum to ~1.00 cleanly
+  for (const cand of r1.candidates) {
+    const sum =
+      cand.weights.macro_scout +
+      cand.weights.quant_analyst +
+      cand.weights.orderflow_radar +
+      cand.weights.liquidity_hunter +
+      cand.weights.regime_sentinel;
+    assert.ok(Math.abs(sum - 1) <= 0.02, `Weights for ${cand.id} must sum cleanly near 1.00 (got ${sum})`);
+  }
+});
+
+test('Audit Invariants: Micro-position TP1/Partial non-zero lot, Gap-Fill Liq/Margin Parity & Marketable LIMIT Parity', () => {
+  const bullCandles = makeBullBreakoutSeries();
+  const marketPrice = bullCandles[bullCandles.length - 1].close;
+  const lastTime = bullCandles[bullCandles.length - 1].time;
+
+  // 1a. Micro-position (0.0001 BTC) in closePositionAtMarket with closeRatio=0.5 must close cleanly rather than leaving remainingBtc=0 ghost
+  const microPos: Position = {
+    id: 'TRD-MICRO-1',
+    side: 'LONG',
+    entryPrice: marketPrice,
+    currentPrice: marketPrice + 120,
+    stopLoss: marketPrice - 400,
+    initialStopLoss: marketPrice - 400,
+    takeProfit1: marketPrice + 100,
+    takeProfit2: marketPrice + 900,
+    liquidationPrice: null,
+    marginUsedUsd: Number((marketPrice * 0.0001).toFixed(2)),
+    leverageUsed: 1,
+    sizeBtc: 0.0001,
+    remainingBtc: 0.0001,
+    notionalUsd: Number((marketPrice * 0.0001).toFixed(2)),
+    tp1Hit: false,
+    realizedPartialPnl: -0.01,
+    feesPaidUsd: 0.01,
+    fundingPaidUsd: 0,
+    slippagePaidUsd: 0,
+    unrealizedPnl: 0.01,
+    unrealizedPnlPct: 0,
+    openedAt: lastTime - 900_000,
+    openedCandleTime: lastTime - 900_000,
+    consensusScore: 82,
+    regime: 'Mở rộng Xu hướng Tăng',
+    executionMode: 'PAPER',
+    venue: 'BINANCE_SPOT',
+  };
+
+  const microHalf = closePositionAtMarket({
+    position: microPos,
+    exitPrice: marketPrice + 150,
+    equity: 100000,
+    closeRatio: 0.5,
+    useBreakEvenAfterTp1: true,
+  });
+  assert.equal(microHalf.nextPosition, null, '0.0001 BTC partial close cannot leave a 0 BTC ghost open position');
+  assert.ok(microHalf.closedTrade, '0.0001 BTC partial close must resolve as a clean closedTrade');
+
+  // 1b. Micro-position hitting TP1 (without TP2) in runPipelineCycle must preserve remainingBtc === 0.0001 & arm BE
+  const tp1Bar: Candle = {
+    time: lastTime + 900_000,
+    open: marketPrice + 20,
+    high: marketPrice + 180,
+    low: marketPrice - 50,
+    close: marketPrice + 120,
+    volume: 550,
+    isClosed: true,
+  };
+  const microTp1Cycle = runPipelineCycle({
+    cycleId: 8801,
+    candles: [...bullCandles, tp1Bar],
+    fundingRate: null,
+    equity: 100000,
+    activePosition: microPos,
+    config: { ...DEFAULT_STRATEGY_CONFIG, useBreakEvenAfterTp1: true },
+  });
+  assert.ok(microTp1Cycle.nextPosition, 'Micro position hitting TP1 only must remain active until TP2 or BE SL');
+  assert.equal(microTp1Cycle.nextPosition.remainingBtc, 0.0001);
+  assert.equal(microTp1Cycle.nextPosition.tp1Hit, true);
+  assert.ok(microTp1Cycle.nextPosition.stopLoss > microPos.entryPrice);
+
+  // 2. Gap-filled Futures Pending Pullback Limit recalculates liquidationPrice & marginUsedUsd from fillPrice
+  const futCfg = {
+    ...DEFAULT_STRATEGY_CONFIG,
+    marketVenue: 'BINANCE_FUTURES' as const,
+    maxLeverage: 4,
+    dynamicLeverageEnabled: true,
+    autoExecute: true,
+    autoEntryMode: 'PULLBACK_LIMIT' as const,
+    autoMinSetupGrade: 'C' as const,
+    minConsensusScore: 55,
+  };
+  const stagedFut = runPipelineCycle({
+    cycleId: 8802,
+    candles: bullCandles,
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    config: futCfg,
+    scenarioHint: 'bull_breakout',
+  });
+  assert.ok(stagedFut.nextPendingAutoOrder);
+  const pendingFut = stagedFut.nextPendingAutoOrder as PendingAutoOrder;
+  const gapFillOpen = Number((pendingFut.limitPrice - 180).toFixed(2));
+  const gapFillCandle: Candle = {
+    time: lastTime + 900_000,
+    open: gapFillOpen,
+    high: pendingFut.limitPrice + 40,
+    low: gapFillOpen - 30,
+    close: gapFillOpen + 25,
+    volume: 620,
+    isClosed: true,
+  };
+  const filledFut = runPipelineCycle({
+    cycleId: 8803,
+    candles: [...bullCandles, gapFillCandle],
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    pendingAutoOrder: pendingFut,
+    config: futCfg,
+    scenarioHint: 'bull_breakout',
+  });
+  assert.ok(filledFut.nextPosition);
+  assert.equal(filledFut.nextPosition.entryPrice, gapFillOpen);
+  const lev = Math.max(1, pendingFut.leverageUsed);
+  assert.equal(
+    filledFut.nextPosition.marginUsedUsd,
+    Number(((gapFillOpen * pendingFut.sizeBtc) / lev).toFixed(2)),
+  );
+  if (lev > 1) {
+    assert.equal(
+      filledFut.nextPosition.liquidationPrice,
+      Number(Math.max(0.01, gapFillOpen * (1 - 1 / lev + 0.005)).toFixed(2)),
+    );
+  }
+
+  // 3. Marketable Manual LIMIT (BUY above market within +25%) fills at marketPrice with Taker fee, and +35% still triggers Fat-Finger veto
+  const bullCfg = {
+    ...DEFAULT_STRATEGY_CONFIG,
+    marketVenue: 'BINANCE_SPOT' as const,
+    minConsensusScore: 60,
+  };
+  const marketableLimitPx = Number((marketPrice * 1.015).toFixed(2));
+  const mktPreFlight = evaluateManualOrderPreFlight({
+    candles: bullCandles,
+    fundingRate: null,
+    equity: 100000,
+    config: bullCfg,
+    orderType: 'LIMIT',
+    limitPrice: marketableLimitPx,
+    scenarioHint: 'bull_breakout',
+    slippageRate: 0,
+  });
+  assert.equal(mktPreFlight.long.approved, true);
+  assert.equal(mktPreFlight.long.isRestingMaker, false);
+  assert.equal(mktPreFlight.long.entryPrice, marketPrice, 'Marketable BUY LIMIT must fill at marketPrice, not inflated limitPrice');
+
+  const mktLimitRes = createManualPosition({
+    id: 'TRD-MKT-LMT',
+    side: 'LONG',
+    orderType: 'LIMIT',
+    limitPrice: marketableLimitPx,
+    candles: bullCandles,
+    fundingRate: null,
+    equity: 100000,
+    config: bullCfg,
+    scenarioHint: 'bull_breakout',
+    slippageRate: 0,
+  });
+  assert.equal(mktLimitRes.approved, true);
+  assert.ok(mktLimitRes.position);
+  assert.equal(mktLimitRes.position.entryPrice, marketPrice);
+  assert.equal(
+    mktLimitRes.entryFeeUsd,
+    Number((marketPrice * mktLimitRes.position.sizeBtc * (MAKER_FEE_RATE * 2)).toFixed(2)),
+  );
+
+  const upsideFatFinger = createManualPosition({
+    id: 'TRD-MKT-FAT',
+    side: 'LONG',
+    orderType: 'LIMIT',
+    limitPrice: Number((marketPrice * 1.35).toFixed(2)),
+    candles: bullCandles,
+    fundingRate: null,
+    equity: 100000,
+    config: bullCfg,
+    scenarioHint: 'bull_breakout',
+  });
+  assert.equal(upsideFatFinger.approved, false);
+  assert.ok(upsideFatFinger.vetoCodes.includes('LIMIT_PRICE_OUT_OF_RANGE'));
+});
+
+
+
 
 
 

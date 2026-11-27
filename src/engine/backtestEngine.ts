@@ -666,3 +666,20 @@ export function runHistoricalBacktest(params: {
     partialFillRatio: params.partialFillRatio ?? 1,
   });
 }
+
+export function runFastWindowSimulation(params: {
+  candles: Candle[];
+  config: StrategyConfig;
+  fundingRate?: number;
+  slippageRate?: number;
+  warmupBars?: number;
+}) {
+  return runCoreSimulationLoop(
+    params.candles,
+    params.config,
+    params.fundingRate ?? 0.0001,
+    params.slippageRate ?? DEFAULT_SLIPPAGE_RATE,
+    params.warmupBars ?? Math.min(60, Math.max(20, Math.floor(params.candles.length * 0.18))),
+  );
+}
+

@@ -1,12 +1,16 @@
-import { Bot, ChevronDown, ChevronUp, Clock, Eye, Play } from 'lucide-react';
+import { Bot, ChevronDown, ChevronUp, Clock, Eye, Film, Layers, Play } from 'lucide-react';
 import type { MarketScenario, TimeframeKey } from '../engine/types';
-import type { CameraPreset } from '../three/AgentWarRoomScene';
+import type { CameraPreset, HologramLayerMode } from '../three/AgentWarRoomScene';
 
 interface BottomDockProps {
   collapsed: boolean;
   onToggleCollapse: () => void;
   activePreset: CameraPreset;
   onSelectPreset: (preset: CameraPreset) => void;
+  aiDirector: boolean;
+  onToggleAiDirector: () => void;
+  hologramLayer: HologramLayerMode;
+  onChangeHologramLayer: (layer: HologramLayerMode) => void;
   simSpeed: number;
   onChangeSpeed: (speed: number) => void;
   scenario: MarketScenario;
@@ -19,7 +23,7 @@ interface BottomDockProps {
 }
 
 const CAMERA_PRESETS: Array<{ id: CameraPreset; label: string }> = [
-  { id: 'overview', label: 'Reset Góc 3D' },
+  { id: 'overview', label: 'Toàn cảnh' },
   { id: 'command_wall', label: 'Màn Hình Lớn' },
   { id: 'btc_core', label: 'Lõi BTC' },
   { id: 'risk_desk', label: 'Khiên Risk' },
@@ -37,6 +41,10 @@ export function BottomDock({
   onToggleCollapse,
   activePreset,
   onSelectPreset,
+  aiDirector,
+  onToggleAiDirector,
+  hologramLayer,
+  onChangeHologramLayer,
   simSpeed,
   onChangeSpeed,
   scenario,
@@ -50,30 +58,31 @@ export function BottomDock({
   return (
     <div
       className="fixed bottom-2 sm:bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center pointer-events-none w-[calc(100vw-1rem)] sm:w-auto"
-      style={{ maxWidth: 'min(1320px, 96vw)' }}
+      style={{ maxWidth: 'min(1380px, 96vw)' }}
     >
-      {/* Collapse / Expand tab attached to top edge of dock */}
+      {/* Collapse / Expand Cinema Mode tab attached to top edge of dock */}
       <button
         type="button"
+        data-testid="dock-cinema-toggle"
         onClick={onToggleCollapse}
         aria-expanded={!collapsed}
         className="pointer-events-auto mb-1 sm:mb-1.5 px-3 py-1 bg-[#0E1525]/95 border border-white/12 rounded-t-lg text-[11px] sm:text-xs font-medium text-slate-300 hover:text-white flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
       >
         {collapsed ? (
           <>
-            <ChevronUp className="w-3.5 h-3.5 text-amber-400" />
-            <span>Hiện điều khiển 3D (H)</span>
+            <ChevronUp className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+            <span>Hiện HUD 3D (H)</span>
           </>
         ) : (
           <>
-            <ChevronDown className="w-3.5 h-3.5 text-amber-400" />
-            <span>Ẩn điều khiển (H)</span>
+            <ChevronDown className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+            <span>Ẩn HUD Cinema (H)</span>
           </>
         )}
       </button>
 
       {!collapsed && (
-        <div className="pointer-events-auto bg-[#0C121E]/95 border border-white/12 rounded-xl px-2.5 sm:px-3.5 py-1.5 sm:py-2 shadow-2xl flex flex-wrap xl:flex-nowrap items-center justify-center gap-1.5 sm:gap-2">
+        <div className="pointer-events-auto bg-[#0C121E]/95 border border-white/12 rounded-xl px-2.5 sm:px-3 py-1.5 sm:py-2 shadow-2xl flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
           {/* Camera Presets */}
           <div className="flex items-center gap-1 shrink-0">
             <Eye className="w-3.5 h-3.5 text-slate-400 mr-0.5 shrink-0 hidden sm:block" aria-hidden="true" />
@@ -82,9 +91,10 @@ export function BottomDock({
                 <button
                   key={p.id}
                   type="button"
+                  data-testid={`camera-preset-${p.id}`}
                   onClick={() => onSelectPreset(p.id)}
-                  className={`px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    activePreset === p.id
+                  className={`px-2 py-1 text-[11px] sm:text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    !aiDirector && activePreset === p.id
                       ? 'bg-amber-500 text-slate-950'
                       : 'text-slate-300 hover:text-white'
                   }`}
@@ -92,10 +102,43 @@ export function BottomDock({
                   {p.label}
                 </button>
               ))}
+              <button
+                type="button"
+                data-testid="dock-ai-director-btn"
+                aria-pressed={aiDirector}
+                onClick={onToggleAiDirector}
+                className={`px-2 py-1 text-[11px] sm:text-xs font-medium rounded-md flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  aiDirector
+                    ? 'bg-sky-400 text-slate-950 font-semibold'
+                    : 'text-sky-300 hover:bg-sky-500/15'
+                }`}
+              >
+                <Film className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span>Đạo diễn AI</span>
+              </button>
             </div>
           </div>
 
           <div className="h-5 w-px bg-white/10 hidden sm:block" aria-hidden="true" />
+
+          {/* 3D Hologram Layer Selector */}
+          <div className="flex items-center gap-1.5">
+            <Layers className="w-3.5 h-3.5 text-sky-400 shrink-0 hidden sm:block" aria-hidden="true" />
+            <label htmlFor="hologram-layer-select" className="sr-only">
+              Lớp hiển thị 3D
+            </label>
+            <select
+              id="hologram-layer-select"
+              data-testid="dock-hologram-layer-select"
+              value={hologramLayer}
+              onChange={(e) => onChangeHologramLayer(e.target.value as HologramLayerMode)}
+              className="bg-[#070B12] border border-white/12 text-sky-300 text-xs font-medium rounded-lg px-2 py-1.5 focus:outline-none focus:border-sky-400 cursor-pointer"
+            >
+              <option value="ALL">3D: Đầy đủ</option>
+              <option value="ORDERFLOW">3D: Sổ lệnh & Thanh lý</option>
+              <option value="MINIMAL">3D: Tối giản</option>
+            </select>
+          </div>
 
           {/* Simulation Speed */}
           <div className="flex items-center gap-1 bg-[#070B12] p-1 rounded-lg border border-white/8">
@@ -115,12 +158,10 @@ export function BottomDock({
             ))}
           </div>
 
-          <div className="h-5 w-px bg-white/10 hidden sm:block" aria-hidden="true" />
-
-          {/* Grouped Timeframe Selector (Phút / Giờ / Ngày) */}
+          {/* Grouped Timeframe Selector */}
           <div className="flex items-center gap-1.5">
-            <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
-            <label htmlFor="trading-timeframe-select" className="text-xs text-slate-400 whitespace-nowrap">
+            <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0 hidden sm:block" aria-hidden="true" />
+            <label htmlFor="trading-timeframe-select" className="text-xs text-slate-400 whitespace-nowrap sr-only sm:not-sr-only">
               Khung:
             </label>
             <select
@@ -164,7 +205,7 @@ export function BottomDock({
 
           {/* Market Regime / Scenario Selector */}
           <div className="flex items-center gap-1.5">
-            <label htmlFor="market-scenario-select" className="text-xs text-slate-400 whitespace-nowrap">
+            <label htmlFor="market-scenario-select" className="text-xs text-slate-400 whitespace-nowrap sr-only sm:not-sr-only">
               Kịch bản:
             </label>
             <select

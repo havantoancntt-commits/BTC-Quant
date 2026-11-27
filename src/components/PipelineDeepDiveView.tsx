@@ -2,7 +2,11 @@ import { ArrowRight, CheckCircle2, ShieldAlert } from 'lucide-react';
 import { getTimeframeMeta } from '../engine/indicators';
 import type {
   AgentId,
+  Candle,
   FeedHealthTelemetry,
+  FuturesMarketMetrics,
+  HtfContext,
+  OrderbookLevel,
   PendingAutoOrder,
   PipelineCycle,
   Position,
@@ -11,10 +15,16 @@ import type {
   TechnicalIndicators,
   TimeframeKey,
 } from '../engine/types';
+import { LiquidationHeatmapPanel } from './LiquidationHeatmapPanel';
 
 interface PipelineDeepDiveViewProps {
   cycle: PipelineCycle | null;
   indicators: TechnicalIndicators;
+  candles?: Candle[];
+  htfContext?: HtfContext;
+  futuresMetrics?: FuturesMarketMetrics;
+  orderbookBids?: OrderbookLevel[];
+  orderbookAsks?: OrderbookLevel[];
   cycleHistory: PipelineCycle[];
   riskEvents: RiskEventRecord[];
   healthTelemetry: FeedHealthTelemetry | null;
@@ -99,6 +109,11 @@ const ARCHITECTURE_STEPS = [
 export function PipelineDeepDiveView({
   cycle,
   indicators,
+  candles,
+  htfContext,
+  futuresMetrics,
+  orderbookBids,
+  orderbookAsks,
   cycleHistory,
   riskEvents,
   healthTelemetry,
@@ -637,6 +652,18 @@ export function PipelineDeepDiveView({
           )}
         </section>
       )}
+
+      {/* Multi-Timeframe Liquidation Heatmap & Liquidity Magnet */}
+      <LiquidationHeatmapPanel
+        heatmap={cycle?.liquidationMap ?? null}
+        candles={candles}
+        indicators={indicators}
+        timeframe={timeframe}
+        htfContext={htfContext}
+        futuresMetrics={futuresMetrics}
+        orderbookBids={orderbookBids}
+        orderbookAsks={orderbookAsks}
+      />
 
       {/* Multi-Agent Cross-Examination Transcript */}
       {cycle?.debate && (

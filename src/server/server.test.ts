@@ -869,6 +869,54 @@ test('HTTP Server API: RBAC/CSRF Auth, CORS Allowlist, Readiness/MarketHealth, S
     assert.equal(reduceExit.data.order.status, 'FILLED');
     assert.equal(reduceExit.data.order.reduceOnly, true);
     assert.equal(reduceExit.data.order.orderRole, 'FINAL_EXIT');
+
+    // 16. Security & Server Risk Gate parity: Spot SHORT blocked, Weekly Loss Limit enforced, backupTo confines paths
+    await requestJson('/api/risk/emergency-stop', 'POST', { active: false }, opHeaders);
+    const spotShortBlock = await requestJson(
+      '/api/execution/order',
+      'POST',
+      {
+        clientOrderId: 'HTTP-SPOT-SHORT-BLOCK',
+        mode: 'PAPER',
+        venue: 'BINANCE_SPOT',
+        side: 'SELL',
+        positionSide: 'SHORT',
+        qtyBtc: 0.02,
+        referencePrice: 92000,
+      },
+      opHeaders,
+    );
+    assert.equal(spotShortBlock.status, 422);
+    assert.ok(String(spotShortBlock.data.error).includes('SPOT_SHORT_BLOCKED'));
+
+    const accWeeklyBreach = {
+      ...repo.getAccountState(),
+      weeklyStartEquity: 100000,
+      weeklyPnlUsd: -7000,
+    };
+    const syncWeekly = await requestJson('/api/state/sync', 'POST', { accountState: accWeeklyBreach }, opHeaders);
+    assert.equal(syncWeekly.status, 200);
+
+    const weeklyLossBlock = await requestJson(
+      '/api/execution/order',
+      'POST',
+      {
+        clientOrderId: 'HTTP-WEEKLY-LOSS-BLOCK',
+        mode: 'PAPER',
+        venue: 'BINANCE_FUTURES',
+        side: 'BUY',
+        positionSide: 'LONG',
+        qtyBtc: 0.02,
+        referencePrice: 92000,
+      },
+      opHeaders,
+    );
+    assert.equal(weeklyLossBlock.status, 422);
+    assert.ok(String(weeklyLossBlock.data.error).includes('WEEKLY_LOSS_LIMIT'));
+
+    assert.throws(() => {
+      repo.backupTo('/etc/aegis-escape-backup.sqlite');
+    }, /escapes|must reside/i);
   } finally {
     marketHub.stop();
     server.closeAllConnections?.();

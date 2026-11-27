@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Activity,
   Check,
@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   Wifi,
 } from 'lucide-react';
+import { evaluateCrossExchangeRouter } from '../engine/smartOrderRouter';
 import type {
   ExchangeConnectorStatus,
   ExchangeId,
@@ -90,6 +91,10 @@ export function ExchangeConnectivityHub({
   onVerifyExchange,
 }: ExchangeConnectivityHubProps) {
   const [copiedEnvFor, setCopiedEnvFor] = useState<ExchangeId | null>(null);
+  const routerSnapshot = useMemo(
+    () => evaluateCrossExchangeRouter(connectors, activeExchangeId),
+    [connectors, activeExchangeId],
+  );
 
   const handleCopyEnvTemplate = (connector: ExchangeConnectorStatus) => {
     const lines = [
@@ -237,6 +242,130 @@ export function ExchangeConnectivityHub({
             API Keys giữ 100% ở ENV backend
             {probedAt ? ` · Cập nhật ${new Date(probedAt).toLocaleTimeString('vi-VN')}` : ''}
           </span>
+        </div>
+      </div>
+
+      {/* Exclusive Feature: Cross-Exchange Smart Order Router (NBBO 6 Sàn) */}
+      <div
+        data-testid="smart-order-router-panel"
+        className="p-4 rounded-xl bg-[#070B12] border border-white/10 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-2.5">
+          <div>
+            <h3 className="text-xs font-semibold text-slate-100">
+              Smart Order Router (NBBO 6 Sàn) &amp; Quét Chênh lệch Arbitrage
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              {routerSnapshot.recommendationNote}
+            </p>
+          </div>
+          <span
+            data-testid="sor-status-label"
+            className={`font-mono text-[11px] font-semibold whitespace-nowrap ${
+              routerSnapshot.status === 'ARB_SIGNAL'
+                ? 'text-emerald-400'
+                : routerSnapshot.status === 'WIDE_DISPERSION'
+                  ? 'text-amber-300'
+                  : routerSnapshot.status === 'EFFICIENT'
+                    ? 'text-sky-300'
+                    : 'text-slate-400'
+            }`}
+          >
+            {routerSnapshot.status === 'ARB_SIGNAL'
+              ? `ARB +${routerSnapshot.netArbBps.toFixed(1)} bps`
+              : routerSnapshot.status === 'WIDE_DISPERSION'
+                ? `PHÂN TÁN ${routerSnapshot.grossArbBps.toFixed(1)} bps`
+                : routerSnapshot.status === 'EFFICIENT'
+                  ? `ĐỒNG BỘ (${routerSnapshot.onlineCount}/6 sàn)`
+                  : 'CHỜ QUÉT 6 SÀN'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs font-mono tabular-nums">
+          <div className="p-3 rounded-lg bg-[#0C121E] border border-white/8 flex items-center justify-between gap-2">
+            <div>
+              <span className="font-sans text-[11px] text-slate-500 block">
+                Best Ask · Mua Rẻ nhất
+              </span>
+              <span className="text-sm font-bold text-emerald-400">
+                {routerSnapshot.bestBuyVenue
+                  ? `${routerSnapshot.bestBuyVenue.name} · $${formatUsd(routerSnapshot.bestBuyVenue.ask)}`
+                  : '--'}
+              </span>
+              {routerSnapshot.buyAdvantageBps > 0 && (
+                <span className="text-[10px] text-emerald-300 block">
+                  Rẻ hơn {routerSnapshot.buyAdvantageBps.toFixed(1)} bps ($
+                  {routerSnapshot.buyAdvantageUsd.toFixed(1)}/BTC)
+                </span>
+              )}
+            </div>
+            {routerSnapshot.bestBuyVenue &&
+              routerSnapshot.bestBuyVenue.exchangeId !== activeExchangeId && (
+                <button
+                  type="button"
+                  data-testid="sor-route-best-buy"
+                  onClick={() => onSelectExchangeFeed(routerSnapshot.bestBuyVenue!.exchangeId)}
+                  className="px-2.5 py-1.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-emerald-300 text-[11px] font-sans font-semibold whitespace-nowrap cursor-pointer shrink-0"
+                >
+                  Định tuyến
+                </button>
+              )}
+          </div>
+
+          <div className="p-3 rounded-lg bg-[#0C121E] border border-white/8 flex items-center justify-between gap-2">
+            <div>
+              <span className="font-sans text-[11px] text-slate-500 block">
+                Best Bid · Bán Cao nhất
+              </span>
+              <span className="text-sm font-bold text-rose-300">
+                {routerSnapshot.bestSellVenue
+                  ? `${routerSnapshot.bestSellVenue.name} · $${formatUsd(routerSnapshot.bestSellVenue.bid)}`
+                  : '--'}
+              </span>
+              {routerSnapshot.sellAdvantageBps > 0 && (
+                <span className="text-[10px] text-amber-300 block">
+                  Lợi hơn {routerSnapshot.sellAdvantageBps.toFixed(1)} bps ($
+                  {routerSnapshot.sellAdvantageUsd.toFixed(1)}/BTC)
+                </span>
+              )}
+            </div>
+            {routerSnapshot.bestSellVenue &&
+              routerSnapshot.bestSellVenue.exchangeId !== activeExchangeId && (
+                <button
+                  type="button"
+                  data-testid="sor-route-best-sell"
+                  onClick={() => onSelectExchangeFeed(routerSnapshot.bestSellVenue!.exchangeId)}
+                  className="px-2.5 py-1.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-amber-300 text-[11px] font-sans font-semibold whitespace-nowrap cursor-pointer shrink-0"
+                >
+                  Định tuyến
+                </button>
+              )}
+          </div>
+
+          <div className="p-3 rounded-lg bg-[#0C121E] border border-white/8">
+            <span className="font-sans text-[11px] text-slate-500 block">
+              Chênh lệch Gộp / Ròng (Hurdle {routerSnapshot.takerHurdleBps}bps)
+            </span>
+            <span
+              className={`text-sm font-bold block ${
+                routerSnapshot.netArbBps > 0
+                  ? 'text-emerald-400'
+                  : routerSnapshot.grossArbBps >= 12
+                    ? 'text-amber-300'
+                    : 'text-slate-200'
+              }`}
+            >
+              {routerSnapshot.onlineCount >= 2
+                ? `${routerSnapshot.grossArbBps >= 0 ? '+' : ''}${routerSnapshot.grossArbBps.toFixed(1)} bps · Net ${routerSnapshot.netArbBps >= 0 ? '+' : ''}${routerSnapshot.netArbBps.toFixed(1)} bps`
+                : '--'}
+            </span>
+            <span className="font-sans text-[10px] text-slate-400 block">
+              Sàn độ trễ thấp nhất:{' '}
+              {routerSnapshot.rankedVenues[0]
+                ? `${routerSnapshot.rankedVenues[0].name} (${routerSnapshot.rankedVenues[0].latencyMs ?? '--'}ms)`
+                : '--'}
+            </span>
+          </div>
         </div>
       </div>
 

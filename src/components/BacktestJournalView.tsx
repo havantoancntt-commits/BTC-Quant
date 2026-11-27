@@ -12,6 +12,11 @@ import {
   YAxis,
 } from 'recharts';
 import { formatTradesAsCsv } from '../engine/multiAgentEngine';
+import { generateRealisticBTCSeries } from '../engine/indicators';
+import {
+  runMonteCarloStressTest,
+  type MonteCarloFanPoint,
+} from '../engine/monteCarloEngine';
 import {
   parseHistoricalCsv,
   runHistoricalBacktest,
@@ -19,11 +24,13 @@ import {
 } from '../engine/backtestEngine';
 import type {
   BacktestReport,
+  Candle,
   ClosedTrade,
   Position,
   StrategyConfig,
   TimeframeKey,
 } from '../engine/types';
+import { WalkForwardCalibratorPanel } from './WalkForwardCalibratorPanel';
 
 interface BacktestJournalViewProps {
   config: StrategyConfig;
@@ -32,6 +39,7 @@ interface BacktestJournalViewProps {
   currentEquity?: number;
   activePosition?: Position | null;
   initialBacktest?: BacktestReport;
+  onApplyCalibratedConfig?: (patch: Partial<StrategyConfig>) => void;
 }
 
 interface LiveEquityChartPoint {
@@ -129,6 +137,27 @@ function BacktestCurveTooltip({
   );
 }
 
+function MonteCarloTooltip({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: Array<{ payload?: MonteCarloFanPoint }>;
+}) {
+  const pt = payload?.[0]?.payload;
+  if (!active || !pt) return null;
+  return (
+    <div className="rounded-lg bg-[#090F1A]/95 border border-white/15 px-3 py-2 shadow-xl text-xs font-mono tabular-nums space-y-1">
+      <div className="text-amber-300 font-semibold">
+        {pt.step === 0 ? 'Vốn Khởi điểm' : `Sau Lệnh thứ ${pt.step}`}
+      </div>
+      <div className="text-emerald-400">Tốt nhất (P95): ${formatUsd(pt.p95)}</div>
+      <div className="text-amber-300 font-semibold">Trung vị (P50): ${formatUsd(pt.p50)}</div>
+      <div className="text-rose-400">Đuôi rủi ro (P5): ${formatUsd(pt.p5)}</div>
+    </div>
+  );
+}
+
 export function BacktestJournalView({
   config,
   liveTrades,
@@ -136,8 +165,15 @@ export function BacktestJournalView({
   currentEquity,
   activePosition,
   initialBacktest,
+  onApplyCalibratedConfig,
 }: BacktestJournalViewProps) {
   const [simHorizon, setSimHorizon] = useState<number>(360);
+  const [historicalCandles, setHistoricalCandles] = useState<Candle[] | null>(null);
+  const [historicalMeta, setHistoricalMeta] = useState<
+    | { kind: 'binance'; interval: TimeframeKey; count: number }
+    | { kind: 'csv'; fileName: string; count: number }
+    | null
+  >(null);
   const [report, setReport] = useState<BacktestReport>(
     () => initialBacktest ?? runSimulationBacktest(config, 360),
   );
@@ -146,9 +182,22 @@ export function BacktestJournalView({
   const [histError, setHistError] = useState<string | null>(null);
   const [filter, setFilter] = useState<TradeFilter>('ALL');
   const [sourceTab, setSourceTab] = useState<'backtest' | 'live'>('backtest');
+  const [mcIterations, setMcIterations] = useState<500 | 1000 | 2500>(1000);
   const [liveMtMSamples, setLiveMtMSamples] = useState<
     Array<{ time: number; equity: number; label: string }>
   >([]);
+
+  const calibratorCandles = useMemo(() => {
+    if (historicalCandles && historicalCandles.length >= 80) {
+      return historicalCandles;
+    }
+    return generateRealisticBTCSeries(
+      simHorizon + 60,
+      88400,
+      20260915,
+      config.tradingTimeframe ?? '15m',
+    );
+  }, [historicalCandles, simHorizon, config.tradingTimeframe]);
 
   useEffect(() => {
     setHistInterval(config.tradingTimeframe ?? '15m');
@@ -157,10 +206,23 @@ export function BacktestJournalView({
   useEffect(() => {
     if (initialBacktest) {
       setReport(initialBacktest);
+    } else if (historicalCandles && historicalCandles.length >= 80 && historicalMeta) {
+      const label =
+        historicalMeta.kind === 'binance'
+          ? `HISTORICAL DATA · ${config.marketVenue} ${historicalMeta.interval} (${historicalMeta.count} nến thực)`
+          : `HISTORICAL CSV · ${historicalMeta.fileName} (${historicalMeta.count} nến)`;
+      setReport(
+        runHistoricalBacktest({
+          candles: historicalCandles,
+          config,
+          dataSourceLabel: label,
+          fundingRate: config.marketVenue === 'BINANCE_FUTURES' ? 0.0001 : 0,
+        }),
+      );
     } else {
-      setReport((prev) => (prev.isSimulatedData ? runSimulationBacktest(config, simHorizon) : prev));
+      setReport(runSimulationBacktest(config, simHorizon));
     }
-  }, [config, simHorizon, initialBacktest]);
+  }, [config, simHorizon, initialBacktest, historicalCandles, historicalMeta]);
 
   const barTfBadge =
     report.barIntervalMinutes < 60
@@ -171,9 +233,9 @@ export function BacktestJournalView({
 
   const handleRunSimulation = (count: number) => {
     setHistError(null);
+    setHistoricalCandles(null);
+    setHistoricalMeta(null);
     setSimHorizon(count);
-    const next = runSimulationBacktest(config, count);
-    setReport(next);
     setSourceTab('backtest');
   };
 
@@ -188,13 +250,8 @@ export function BacktestJournalView({
       if (!res.ok || !data?.ok || !Array.isArray(data.candles) || data.candles.length < 80) {
         throw new Error(data?.error ?? 'Không tải đủ nến lịch sử từ sàn Binance.');
       }
-      const next = runHistoricalBacktest({
-        candles: data.candles,
-        config,
-        dataSourceLabel: `HISTORICAL DATA · ${config.marketVenue} ${histInterval} (${data.candles.length} nến thực)`,
-        fundingRate: config.marketVenue === 'BINANCE_FUTURES' ? 0.0001 : 0,
-      });
-      setReport(next);
+      setHistoricalCandles(data.candles);
+      setHistoricalMeta({ kind: 'binance', interval: histInterval, count: data.candles.length });
       setSourceTab('backtest');
     } catch (err) {
       setHistError(err instanceof Error ? err.message : 'Lỗi tải dữ liệu lịch sử.');
@@ -216,13 +273,8 @@ export function BacktestJournalView({
         );
         return;
       }
-      const next = runHistoricalBacktest({
-        candles: parsed.candles,
-        config,
-        dataSourceLabel: `HISTORICAL CSV · ${file.name} (${parsed.candles.length} nến)`,
-        fundingRate: config.marketVenue === 'BINANCE_FUTURES' ? 0.0001 : 0,
-      });
-      setReport(next);
+      setHistoricalCandles(parsed.candles);
+      setHistoricalMeta({ kind: 'csv', fileName: file.name, count: parsed.candles.length });
       setSourceTab('backtest');
     } catch (err) {
       setHistError(err instanceof Error ? err.message : 'Không thể đọc tệp CSV.');
@@ -425,6 +477,28 @@ export function BacktestJournalView({
       domainMax: Number((maxEq + pad).toFixed(2)),
     };
   }, [report.equityCurve]);
+
+  const monteCarloTrades =
+    sourceTab === 'live' && liveTrades.length >= 2 ? liveTrades : report.trades;
+  const monteCarloUsingLive = sourceTab === 'live' && liveTrades.length >= 2;
+  const monteCarlo = useMemo(() => {
+    const mcReport = runMonteCarloStressTest({
+      trades: monteCarloTrades,
+      initialCapital: config.initialCapital,
+      iterations: mcIterations,
+    });
+    if (!mcReport.available || mcReport.fanSeries.length === 0) {
+      return { report: mcReport, domainMin: config.initialCapital * 0.9, domainMax: config.initialCapital * 1.1 };
+    }
+    const minP5 = Math.min(...mcReport.fanSeries.map((p) => p.p5), config.initialCapital);
+    const maxP95 = Math.max(...mcReport.fanSeries.map((p) => p.p95), config.initialCapital);
+    const span = Math.max(maxP95 - minP5, config.initialCapital * 0.02);
+    return {
+      report: mcReport,
+      domainMin: Number(Math.max(0, minP5 - span * 0.08).toFixed(0)),
+      domainMax: Number((maxP95 + span * 0.08).toFixed(0)),
+    };
+  }, [monteCarloTrades, config.initialCapital, mcIterations]);
 
   const handleExportCsv = () => {
     const csv = formatTradesAsCsv(filteredTrades);
@@ -901,6 +975,182 @@ export function BacktestJournalView({
         </div>
       )}
 
+      {/* Exclusive Feature: Institutional Monte Carlo Stress-Test & CVaR Tail-Risk Engine */}
+      <section
+        aria-label="Phòng Thử nghiệm Áp lực Monte Carlo và CVaR"
+        data-testid="monte-carlo-stress-lab"
+        className="bg-[#0C121E] border border-white/10 rounded-xl p-5 space-y-4"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="font-display text-sm font-semibold text-slate-100">
+                Kiểm thử Áp lực Monte Carlo &amp; Rủi ro Đuôi (95% VaR / CVaR)
+              </h2>
+              {monteCarlo.report.available && (
+                <span
+                  data-testid="monte-carlo-rating"
+                  className={`font-mono text-[10px] font-bold px-2 py-0.5 rounded border whitespace-nowrap ${
+                    monteCarlo.report.survivalRating === 'APEX_ROBUST'
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
+                      : monteCarlo.report.survivalRating === 'INSTITUTIONAL'
+                        ? 'bg-sky-500/15 text-sky-300 border-sky-400/35'
+                        : monteCarlo.report.survivalRating === 'MODERATE_TAIL'
+                          ? 'bg-amber-500/15 text-amber-300 border-amber-400/35'
+                          : 'bg-rose-500/15 text-rose-300 border-rose-400/35'
+                  }`}
+                >
+                  {monteCarlo.report.survivalRating}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-400 mt-0.5">
+              {monteCarlo.report.available
+                ? `Bootstrap ${monteCarlo.report.iterations.toLocaleString('en-US')} kịch bản hoán vị ngẫu nhiên qua ${monteCarlo.report.horizonTrades} lệnh từ mẫu ${monteCarlo.report.sampleTradesCount} lệnh (${monteCarloUsingLive ? 'Phiên Thực tế' : 'Backtest'}).`
+                : 'Cần tối thiểu 2 lệnh đã đóng để chạy mô phỏng xác suất rủi ro đuôi Monte Carlo.'}
+            </p>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Số lượng kịch bản Monte Carlo"
+            className="flex items-center gap-1 bg-[#070B12] p-1 rounded-lg border border-white/10 shrink-0 self-start sm:self-auto"
+          >
+            {([500, 1000, 2500] as const).map((iters) => (
+              <button
+                key={iters}
+                type="button"
+                data-testid={`mc-iter-${iters}`}
+                onClick={() => setMcIterations(iters)}
+                className={`px-2.5 py-1.5 text-xs font-mono font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  mcIterations === iters
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {iters.toLocaleString('en-US')} kịch bản
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {monteCarlo.report.available ? (
+          <>
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 py-3 px-4 rounded-lg bg-[#070B12] border border-white/8 text-xs font-mono tabular-nums">
+              <div>
+                <span className="font-sans text-[11px] text-slate-500 block">
+                  Xác suất Có Lãi / Trung vị P50
+                </span>
+                <span className="text-sm font-bold text-emerald-400 block mt-0.5">
+                  {monteCarlo.report.profitProbabilityPct}% · ${formatUsd(monteCarlo.report.p50TerminalEquity)}
+                </span>
+              </div>
+              <div>
+                <span className="font-sans text-[11px] text-slate-500 block">
+                  95% VaR / CVaR (Đuôi xấu 5%)
+                </span>
+                <span className="text-sm font-bold text-rose-400 block mt-0.5">
+                  {monteCarlo.report.var95Usd > 0 ? `-$${formatUsd(monteCarlo.report.var95Usd)}` : '$0'} /{' '}
+                  {monteCarlo.report.cvar95Usd > 0 ? `-$${formatUsd(monteCarlo.report.cvar95Usd)}` : '$0'}
+                </span>
+              </div>
+              <div>
+                <span className="font-sans text-[11px] text-slate-500 block">
+                  Xác suất Sụt giảm ≥{monteCarlo.report.ruinDrawdownPct}%
+                </span>
+                <span
+                  className={`text-sm font-bold block mt-0.5 ${
+                    monteCarlo.report.ruinProbabilityPct <= 3
+                      ? 'text-emerald-400'
+                      : monteCarlo.report.ruinProbabilityPct <= 10
+                        ? 'text-amber-300'
+                        : 'text-rose-400'
+                  }`}
+                >
+                  {monteCarlo.report.ruinProbabilityPct}%
+                </span>
+              </div>
+              <div>
+                <span className="font-sans text-[11px] text-slate-500 block">
+                  Median / P95 Stress MaxDD
+                </span>
+                <span className="text-sm font-bold text-slate-100 block mt-0.5">
+                  -{monteCarlo.report.medianMaxDrawdownPct}% ·{' '}
+                  <span className="text-rose-300">-{monteCarlo.report.p95MaxDrawdownPct}%</span>
+                </span>
+              </div>
+            </div>
+
+            <div className="w-full h-56 min-w-0 bg-[#070B12] rounded-lg border border-white/8 pt-3 pr-3 pb-1 pl-1">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={190}>
+                <AreaChart
+                  data={monteCarlo.report.fanSeries}
+                  margin={{ top: 10, right: 20, left: 6, bottom: 4 }}
+                >
+                  <CartesianGrid stroke="rgba(148,163,184,0.10)" strokeDasharray="3 3" vertical={false} />
+                  <XAxis
+                    dataKey="label"
+                    padding={{ left: 10, right: 14 }}
+                    tick={{ fill: '#94A3B8', fontSize: 11, fontFamily: 'ui-monospace, monospace' }}
+                    axisLine={{ stroke: 'rgba(148,163,184,0.18)' }}
+                    tickLine={false}
+                    minTickGap={28}
+                  />
+                  <YAxis
+                    domain={[monteCarlo.domainMin, monteCarlo.domainMax]}
+                    tickFormatter={formatAxisUsd}
+                    width={60}
+                    tick={{ fill: '#94A3B8', fontSize: 11, fontFamily: 'ui-monospace, monospace' }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <Tooltip content={<MonteCarloTooltip />} />
+                  <ReferenceLine
+                    y={config.initialCapital}
+                    stroke="rgba(148, 163, 184, 0.4)"
+                    strokeDasharray="3 3"
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="rangeOuter"
+                    stroke="none"
+                    fill="#38BDF8"
+                    fillOpacity={0.14}
+                    isAnimationActive={false}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="p95"
+                    stroke="#34D399"
+                    strokeWidth={1.4}
+                    strokeDasharray="3 3"
+                    dot={false}
+                    isAnimationActive={false}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="p50"
+                    stroke="#F59E0B"
+                    strokeWidth={2.4}
+                    dot={false}
+                    isAnimationActive={false}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="p5"
+                    stroke="#F43F5E"
+                    strokeWidth={1.8}
+                    strokeDasharray="4 3"
+                    dot={false}
+                    isAnimationActive={false}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          </>
+        ) : null}
+      </section>
+
       {/* Long/Short & Market Regime Breakdown */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="bg-[#0C121E] border border-white/10 rounded-xl p-5 space-y-3">
@@ -1074,6 +1324,13 @@ export function BacktestJournalView({
           )}
         </div>
       </div>
+
+      {/* Exclusive Feature: Walk-Forward Auto-Calibrator & Regime Parameter Drift Monitor */}
+      <WalkForwardCalibratorPanel
+        candles={calibratorCandles}
+        config={config}
+        onApplyCalibratedConfig={onApplyCalibratedConfig}
+      />
 
       {/* Trade Ledger Table */}
       <div className="space-y-4">

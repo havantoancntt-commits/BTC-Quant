@@ -5,9 +5,12 @@ import type {
   AgentId,
   AutoTradeProfile,
   Candle,
+  LiquidationHeatmapSummary,
+  OrderbookLevel,
   PendingAutoOrder,
   PipelineCycle,
   PipelineStage,
+  Position,
   TechnicalIndicators,
   TimeframeKey,
 } from '../engine/types';
@@ -18,13 +21,31 @@ import {
   paintMasterCommandWall,
   type ScreenRenderData,
 } from './WarRoomScreens';
+import {
+  buildWarRoomArchitecture,
+  createWarRoomPostProcessing,
+  type PostProcessPipeline,
+  type WarRoomArchitectureHandles,
+} from './WarRoomEnvironment';
+import {
+  clampSpatialTooltipCoords,
+  computeOrderbook3DBars,
+  computePriceOrbitLevels,
+  selectAiDirectorShot,
+  type CameraPreset,
+  type HologramLayerMode,
+  type PriceOrbitLevel,
+} from './warRoomSpatialMath';
 
-export type CameraPreset =
-  | 'overview'
-  | 'btc_core'
-  | 'risk_desk'
-  | 'command_wall'
-  | 'agent_focus';
+export type { CameraPreset, HologramLayerMode };
+
+export interface HoverAgentInfo {
+  agentId: AgentId;
+  title: string;
+  screenX: number;
+  screenY: number;
+  visible: boolean;
+}
 
 export interface SceneSyncPayload {
   candles: Candle[];
@@ -35,7 +56,13 @@ export interface SceneSyncPayload {
   simSpeed: number;
   hasActivePosition: boolean;
   positionSide: 'LONG' | 'SHORT' | null;
+  activePosition?: Position | null;
   pendingAutoOrder?: PendingAutoOrder | null;
+  orderbookBids?: OrderbookLevel[];
+  orderbookAsks?: OrderbookLevel[];
+  liquidationHeatmap?: LiquidationHeatmapSummary | null;
+  hologramLayer?: HologramLayerMode;
+  aiDirector?: boolean;
   drawerOpen?: boolean;
   tradingTimeframe?: TimeframeKey;
   autoExecute?: boolean;
@@ -89,8 +116,7 @@ const AGENT_SHORT_LABELS: Record<AgentId, string> = {
 // Pre-allocated scratch math helpers (zero GC inside animation loop)
 const _scratchVec3 = new THREE.Vector3();
 const _scratchDir = new THREE.Vector3();
-const _scratchRight = new THREE.Vector3();
-const _scratchUp = new THREE.Vector3(0, 1, 0);
+const _scratchProj = new THREE.Vector3();
 const _scratchColor = new THREE.Color();
 
 function detectSoftwareGl(): boolean {
@@ -371,6 +397,7 @@ interface AgentRig {
   headGroup: THREE.Group;
   leftArmGroup: THREE.Group;
   rightArmGroup: THREE.Group;
+  holoGlyphGroup: THREE.Group;
   accentMeshes: THREE.Mesh[];
   statusMaterial: THREE.MeshStandardMaterial;
   haloMesh: THREE.Mesh;
@@ -387,6 +414,22 @@ interface DataPulseUnit {
   curveIndex: number;
   progress: number;
   speed: number;
+  active: boolean;
+}
+
+interface DepthTowerSlot {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshStandardMaterial;
+  targetHeight: number;
+  targetIntensity: number;
+}
+
+interface OrbitRingSlot {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  targetY: number;
+  targetOpacity: number;
+  targetScale: number;
   active: boolean;
 }
 
@@ -410,6 +453,11 @@ export class AgentWarRoomScene {
   private pointer = new THREE.Vector2();
   private lastHoverCheck = 0;
   private hoveredAgentId: AgentId | null = null;
+  private lastHoverEmitMs = 0;
+
+  // Architectural Rotunda & GPU Post-Processing
+  private archHandles: WarRoomArchitectureHandles | null = null;
+  private postProcess: PostProcessPipeline | null = null;
 
   // Giant Master Command Wall
   private masterWallCanvas!: HTMLCanvasElement;
@@ -417,13 +465,19 @@ export class AgentWarRoomScene {
   private masterWallFrameMat!: THREE.MeshStandardMaterial;
   private masterWallProxy!: THREE.Mesh;
 
-  // Central BTC core animated parts
+  // Central BTC core animated parts + 3D Orderbook Depth + Price/Liquidation Orbit Rings
   private btcCoinGroup = new THREE.Group();
   private emitterMat!: THREE.MeshStandardMaterial;
   private coreBeaconMat!: THREE.MeshBasicMaterial;
   private gimbalOuter!: THREE.Mesh;
   private gimbalInner!: THREE.Mesh;
   private candleBars: Array<{ body: THREE.Mesh; wick: THREE.Mesh; mat: THREE.MeshStandardMaterial }> = [];
+  private bidDepthTowers: DepthTowerSlot[] = [];
+  private askDepthTowers: DepthTowerSlot[] = [];
+  private depthGroup = new THREE.Group();
+  private orbitRingSlots: OrbitRingSlot[] = [];
+  private orbitGroup = new THREE.Group();
+  private lastOrderbookImbalanceRatio = 0;
 
   // Collaboration conduits & live debate beams
   private conduits: Array<{
@@ -445,8 +499,9 @@ export class AgentWarRoomScene {
   private camTransitionActive = false;
   private currentPreset: CameraPreset = 'overview';
   private lastDrawerOpen: boolean | undefined = undefined;
-  private camDesiredPos = new THREE.Vector3(0, 10.6, 18.8);
-  private camDesiredTarget = new THREE.Vector3(0, 2.2, -1.6);
+  private lastDirectorKey = '';
+  private camDesiredPos = new THREE.Vector3(0, 9.4, 19.2);
+  private camDesiredTarget = new THREE.Vector3(0, 2.55, -1.8);
 
   // Synced state ref
   private syncState: SceneSyncPayload = {
@@ -457,7 +512,13 @@ export class AgentWarRoomScene {
     simSpeed: 1,
     hasActivePosition: false,
     positionSide: null,
+    activePosition: null,
     pendingAutoOrder: null,
+    orderbookBids: [],
+    orderbookAsks: [],
+    liquidationHeatmap: null,
+    hologramLayer: 'ALL',
+    aiDirector: false,
     drawerOpen: false,
     tradingTimeframe: '15m',
     autoExecute: true,
@@ -470,6 +531,8 @@ export class AgentWarRoomScene {
   private lastCycleId = -1;
 
   private onSelectAgentCb: (agentId: AgentId | null) => void;
+  private onHoverAgentCb?: (info: HoverAgentInfo | null) => void;
+  private onUserOrbitStartCb?: () => void;
   private shadowTex: THREE.CanvasTexture;
   private floorTex: THREE.CanvasTexture;
   private coinDialTex: THREE.CanvasTexture;
@@ -481,9 +544,15 @@ export class AgentWarRoomScene {
   constructor(
     container: HTMLElement,
     onSelectAgent: (agentId: AgentId | null) => void,
+    options?: {
+      onHoverAgent?: (info: HoverAgentInfo | null) => void;
+      onUserOrbitStart?: () => void;
+    },
   ) {
     this.container = container;
     this.onSelectAgentCb = onSelectAgent;
+    this.onHoverAgentCb = options?.onHoverAgent;
+    this.onUserOrbitStartCb = options?.onUserOrbitStart;
     this.isSoftwareGl = detectSoftwareGl();
 
     this.renderer = new THREE.WebGLRenderer({
@@ -518,9 +587,9 @@ export class AgentWarRoomScene {
     this.scene.environment = this.envTexture;
     pmremGenerator.dispose();
 
-    // Framing overview shows all 8 Robot Workstations + BTC Core + Giant Master Command Wall
-    this.camDesiredPos.set(0, 10.6, 18.8);
-    this.camDesiredTarget.set(0, 2.25, -1.8);
+    // Framing overview shows all 8 Robot Workstations + BTC Core + unobstructed Giant Master Command Wall
+    this.camDesiredPos.set(0, 9.4, 19.2);
+    this.camDesiredTarget.set(0, 2.55, -1.8);
     this.camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 200);
     this.camera.position.copy(this.camDesiredPos);
 
@@ -540,6 +609,7 @@ export class AgentWarRoomScene {
     this.controls.addEventListener('start', () => {
       this.camTransitionActive = false;
       this.userMovedCamera = true;
+      this.onUserOrbitStartCb?.();
     });
 
     this.shadowTex = createContactShadowTexture();
@@ -550,14 +620,29 @@ export class AgentWarRoomScene {
     this.coinBumpTex = coinTextures.bumpTex;
 
     this.setupLighting();
+    this.archHandles = buildWarRoomArchitecture({
+      scene: this.scene,
+      maxAnisotropy: this.maxAnisotropy,
+      isSoftwareGl: this.isSoftwareGl,
+    });
     this.buildArenaFloor();
     this.buildAmbientOrbitalField();
     this.buildCentralBtcCore();
+    this.buildOrderbookDepthAndOrbitRings();
     this.buildMasterCommandWall();
     this.buildAllAgents();
     this.buildConduitsAndPulses();
     this.buildShockwaveRing();
     this.refreshAllDisplayTextures();
+
+    this.postProcess = createWarRoomPostProcessing({
+      renderer: this.renderer,
+      scene: this.scene,
+      camera: this.camera,
+      width,
+      height,
+      isSoftwareGl: this.isSoftwareGl,
+    });
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
@@ -566,7 +651,7 @@ export class AgentWarRoomScene {
     this.bindEvents();
     this.updateSceneKinematics(0.016, 0.016, 0);
     this.controls.update();
-    this.renderer.render(this.scene, this.camera);
+    this.renderFrame();
     this.startLoop();
   }
 
@@ -913,7 +998,99 @@ export class AgentWarRoomScene {
       this.candleBars.push({ body, wick, mat });
     }
 
+    // Raycast proxy so clicking the central BTC Hologram flies straight to BTC Core preset
+    const btcProxy = new THREE.Mesh(
+      new THREE.CylinderGeometry(2.15, 2.15, 3.2, 16),
+      new THREE.MeshBasicMaterial({ visible: false }),
+    );
+    btcProxy.position.set(0, 1.6, 0);
+    btcProxy.layers.set(1);
+    btcProxy.userData.preset = 'btc_core';
+    coreGroup.add(btcProxy);
+    this.interactables.push(btcProxy);
+
     this.scene.add(coreGroup);
+  }
+
+  private buildOrderbookDepthAndOrbitRings(): void {
+    // 1. Live 3D Orderbook Depth Towers flanking BTC Core (10 Bid emerald left wing + 10 Ask rose right wing)
+    const barGeo = new THREE.BoxGeometry(0.2, 1.0, 0.28);
+    const barCount = 10;
+    const depthRadius = 3.68;
+
+    for (let i = 0; i < barCount; i++) {
+      const t = i / (barCount - 1);
+      // Bids fan cleanly on left flank (122 deg -> 232 deg)
+      const bidAngle = THREE.MathUtils.lerp(THREE.MathUtils.degToRad(122), THREE.MathUtils.degToRad(232), t);
+      const bidMat = new THREE.MeshStandardMaterial({
+        color: 0x10b981,
+        emissive: 0x10b981,
+        emissiveIntensity: 0.78,
+        roughness: 0.26,
+        metalness: 0.42,
+        transparent: true,
+        opacity: 0.84,
+      });
+      const bidMesh = new THREE.Mesh(barGeo, bidMat);
+      bidMesh.position.set(Math.cos(bidAngle) * depthRadius, 0.22, Math.sin(bidAngle) * depthRadius);
+      bidMesh.lookAt(0, 0.22, 0);
+      this.depthGroup.add(bidMesh);
+      this.bidDepthTowers.push({
+        mesh: bidMesh,
+        mat: bidMat,
+        targetHeight: 0.35,
+        targetIntensity: 0.65,
+      });
+
+      // Asks fan symmetrically on right flank (+58 deg -> -52 deg)
+      const askAngle = THREE.MathUtils.lerp(THREE.MathUtils.degToRad(58), THREE.MathUtils.degToRad(-52), t);
+      const askMat = new THREE.MeshStandardMaterial({
+        color: 0xf43f5e,
+        emissive: 0xf43f5e,
+        emissiveIntensity: 0.78,
+        roughness: 0.26,
+        metalness: 0.42,
+        transparent: true,
+        opacity: 0.84,
+      });
+      const askMesh = new THREE.Mesh(barGeo, askMat);
+      askMesh.position.set(Math.cos(askAngle) * depthRadius, 0.22, Math.sin(askAngle) * depthRadius);
+      askMesh.lookAt(0, 0.22, 0);
+      this.depthGroup.add(askMesh);
+      this.askDepthTowers.push({
+        mesh: askMesh,
+        mat: askMat,
+        targetHeight: 0.35,
+        targetIntensity: 0.65,
+      });
+    }
+
+    this.scene.add(this.depthGroup);
+
+    // 2. Pool of 8 Holographic Price Orbit Rings (Spot, Entry, SL, TP1, TP2, Pullback, Short/Long Liq Magnet)
+    const ringGeo = new THREE.TorusGeometry(1.0, 0.011, 8, 72);
+    for (let i = 0; i < 8; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(ringGeo, mat);
+      mesh.rotation.x = Math.PI / 2;
+      mesh.position.y = 1.2;
+      mesh.visible = false;
+      this.orbitGroup.add(mesh);
+      this.orbitRingSlots.push({
+        mesh,
+        mat,
+        targetY: 1.2,
+        targetOpacity: 0,
+        targetScale: 2.8,
+        active: false,
+      });
+    }
+    this.scene.add(this.orbitGroup);
   }
 
   private buildMasterCommandWall(): void {
@@ -1423,8 +1600,57 @@ export class AgentWarRoomScene {
     rearGlass.position.set(0, monitorCenterY, -0.088);
     deskGroup.add(rearGlass);
 
+    // Sleek Angled Holographic Side-Wing Displays & Under-Desk Accent Strip
+    for (const wingSide of [-1, 1]) {
+      const wingPanel = new THREE.Mesh(
+        new THREE.BoxGeometry(0.42, 0.64, 0.045),
+        monitorShellMat,
+      );
+      wingPanel.position.set(wingSide * 1.06, monitorCenterY - 0.05, 0.08);
+      wingPanel.rotation.y = -wingSide * 0.42;
+      deskGroup.add(wingPanel);
+
+      const wingGlow = new THREE.Mesh(
+        new THREE.BoxGeometry(0.32, 0.52, 0.015),
+        statusMaterial,
+      );
+      wingGlow.position.set(wingSide * 1.06, monitorCenterY - 0.05, 0.11);
+      wingGlow.rotation.y = -wingSide * 0.42;
+      deskGroup.add(wingGlow);
+    }
+
+    const underDeskStrip = new THREE.Mesh(
+      new THREE.BoxGeometry(0.96, 0.024, 0.04),
+      statusMaterial,
+    );
+    underDeskStrip.position.set(0, 0.88, 0.36);
+    deskGroup.add(underDeskStrip);
+
+    // Floating 3D Specialist Role Hologram Glyph hovering above workstation
+    const holoGlyphGroup = new THREE.Group();
+    holoGlyphGroup.position.set(0, 2.38, -0.04);
+    const glyphRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.22, 0.014, 8, 28),
+      statusMaterial,
+    );
+    glyphRing.rotation.x = Math.PI / 2;
+    holoGlyphGroup.add(glyphRing);
+
+    const glyphCoreGeo =
+      agentId === 'risk_guardian' || agentId === 'regime_sentinel'
+        ? new THREE.OctahedronGeometry(0.11, 0)
+        : agentId === 'strategy_architect'
+          ? new THREE.IcosahedronGeometry(0.11, 0)
+          : agentId === 'execution_commander'
+            ? new THREE.ConeGeometry(0.1, 0.2, 6)
+            : new THREE.TetrahedronGeometry(0.12, 0);
+    const glyphCore = new THREE.Mesh(glyphCoreGeo, statusMaterial);
+    glyphCore.position.y = 0.05;
+    holoGlyphGroup.add(glyphCore);
+    deskGroup.add(holoGlyphGroup);
+
     const screenWorldAnchor = new THREE.Object3D();
-    screenWorldAnchor.position.set(0, monitorCenterY, 0);
+    screenWorldAnchor.position.set(0, monitorCenterY + 0.35, 0);
     deskGroup.add(screenWorldAnchor);
 
     group.add(deskGroup);
@@ -1446,10 +1672,10 @@ export class AgentWarRoomScene {
 
     // Simplified Raycast Proxy on Layer 1
     const proxyMesh = new THREE.Mesh(
-      new THREE.CylinderGeometry(1.35, 1.35, 2.7, 12),
+      new THREE.CylinderGeometry(1.55, 1.55, 2.85, 12),
       new THREE.MeshBasicMaterial({ visible: false }),
     );
-    proxyMesh.position.y = 1.35;
+    proxyMesh.position.y = 1.4;
     proxyMesh.layers.set(1);
     proxyMesh.userData.agentId = agentId;
     group.add(proxyMesh);
@@ -1462,7 +1688,7 @@ export class AgentWarRoomScene {
       depthWrite: false,
     });
     const nameplateSprite = new THREE.Sprite(labelMat);
-    nameplateSprite.position.set(0, 2.95, 0);
+    nameplateSprite.position.set(0, 3.05, 0);
     nameplateSprite.scale.set(2.35, 0.44, 1);
     group.add(nameplateSprite);
 
@@ -1474,6 +1700,7 @@ export class AgentWarRoomScene {
       headGroup,
       leftArmGroup,
       rightArmGroup,
+      holoGlyphGroup,
       accentMeshes,
       statusMaterial,
       haloMesh,
@@ -1614,6 +1841,8 @@ export class AgentWarRoomScene {
       hasActivePosition: this.syncState.hasActivePosition,
       positionSide: this.syncState.positionSide,
       pendingAutoOrder: this.syncState.pendingAutoOrder,
+      liquidationHeatmap: this.syncState.liquidationHeatmap,
+      orderbookImbalanceRatio: this.lastOrderbookImbalanceRatio,
       tradingTimeframe: this.syncState.tradingTimeframe,
       autoExecute: this.syncState.autoExecute,
       autoTradeProfile: this.syncState.autoTradeProfile,
@@ -1644,6 +1873,7 @@ export class AgentWarRoomScene {
   public syncData(payload: SceneSyncPayload): void {
     this.syncState = payload;
     this.updateCandlestickArc(payload.candles);
+    this.updateOrderbookAndOrbitTargets(payload);
 
     const lastC = payload.candles[payload.candles.length - 1];
     const renderKey = [
@@ -1652,6 +1882,7 @@ export class AgentWarRoomScene {
       payload.selectedAgentId ?? 'none',
       payload.hasActivePosition ? payload.positionSide : 'flat',
       payload.pendingAutoOrder ? `${payload.pendingAutoOrder.id}:${payload.pendingAutoOrder.barsRemaining}` : 'nopend',
+      payload.liquidationHeatmap?.magnetPrice ?? 0,
       lastC?.close ?? 0,
       payload.candles.length,
       payload.tradingTimeframe ?? '15m',
@@ -1665,6 +1896,21 @@ export class AgentWarRoomScene {
     }
 
     if (
+      payload.aiDirector &&
+      !this.userMovedCamera
+    ) {
+      const directorKey = `${payload.activeStage}|${payload.cycle?.cycleId ?? -1}|${payload.hasActivePosition}`;
+      if (directorKey !== this.lastDirectorKey) {
+        this.lastDirectorKey = directorKey;
+        const shot = selectAiDirectorShot({
+          activeStage: payload.activeStage,
+          cycle: payload.cycle,
+          hasActivePosition: payload.hasActivePosition,
+          positionSide: payload.positionSide,
+        });
+        this.setCameraPreset(shot.preset, shot.agentId);
+      }
+    } else if (
       !this.userMovedCamera &&
       payload.drawerOpen !== undefined &&
       payload.drawerOpen !== this.lastDrawerOpen &&
@@ -1687,6 +1933,76 @@ export class AgentWarRoomScene {
         this.triggerShockwave('SHORT');
       } else if (payload.cycle.actionTaken === 'VETO_SKIP') {
         this.triggerShockwave('VETO');
+      }
+    }
+  }
+
+  private updateOrderbookAndOrbitTargets(payload: SceneSyncPayload): void {
+    const refPrice = payload.candles[payload.candles.length - 1]?.close ?? 92000;
+    const depth = computeOrderbook3DBars({
+      bids: payload.orderbookBids,
+      asks: payload.orderbookAsks,
+      referencePrice: refPrice,
+      barCount: this.bidDepthTowers.length,
+    });
+    this.lastOrderbookImbalanceRatio = depth.imbalanceRatio;
+
+    const bidSrcLen = Math.max(1, depth.bids.length);
+    for (let i = 0; i < this.bidDepthTowers.length; i++) {
+      const slot = this.bidDepthTowers[i];
+      const mappedIdx = Math.min(
+        bidSrcLen - 1,
+        Math.floor((i * bidSrcLen) / this.bidDepthTowers.length),
+      );
+      const bar = depth.bids[mappedIdx];
+      const subStepAtten = bidSrcLen < this.bidDepthTowers.length && i % 2 === 1 ? 0.86 : 1.0;
+      if (bar) {
+        slot.targetHeight = Number((bar.normalizedHeight * subStepAtten).toFixed(4));
+        slot.targetIntensity = 0.38 + bar.intensity * 0.75 * subStepAtten;
+      } else {
+        slot.targetHeight = 0.22;
+        slot.targetIntensity = 0.3;
+      }
+    }
+
+    const askSrcLen = Math.max(1, depth.asks.length);
+    for (let i = 0; i < this.askDepthTowers.length; i++) {
+      const slot = this.askDepthTowers[i];
+      const mappedIdx = Math.min(
+        askSrcLen - 1,
+        Math.floor((i * askSrcLen) / this.askDepthTowers.length),
+      );
+      const bar = depth.asks[mappedIdx];
+      const subStepAtten = askSrcLen < this.askDepthTowers.length && i % 2 === 1 ? 0.86 : 1.0;
+      if (bar) {
+        slot.targetHeight = Number((bar.normalizedHeight * subStepAtten).toFixed(4));
+        slot.targetIntensity = 0.38 + bar.intensity * 0.75 * subStepAtten;
+      } else {
+        slot.targetHeight = 0.22;
+        slot.targetIntensity = 0.3;
+      }
+    }
+
+    const levels: PriceOrbitLevel[] = computePriceOrbitLevels({
+      candles: payload.candles,
+      currentPrice: refPrice,
+      activePosition: payload.activePosition,
+      pendingAutoOrder: payload.pendingAutoOrder,
+      liquidationHeatmap: payload.liquidationHeatmap,
+    });
+
+    for (let i = 0; i < this.orbitRingSlots.length; i++) {
+      const slot = this.orbitRingSlots[i];
+      const lvl = levels[i];
+      if (lvl) {
+        slot.active = true;
+        slot.targetY = lvl.yWorld;
+        slot.targetOpacity = lvl.opacity;
+        slot.targetScale = lvl.radius;
+        slot.mat.color.setHex(lvl.colorHex);
+      } else {
+        slot.active = false;
+        slot.targetOpacity = 0;
       }
     }
   }
@@ -1728,12 +2044,17 @@ export class AgentWarRoomScene {
     this.currentPreset = preset;
     this.camTransitionActive = true;
     this.userMovedCamera = false;
+    if (this.hoveredAgentId !== null) {
+      this.hoveredAgentId = null;
+      this.emitHoveredProjection(null);
+      this.renderer.domElement.style.cursor = 'grab';
+    }
     const desktopDrawerShift =
       this.syncState.drawerOpen === true && this.container.clientWidth >= 768 ? 1.5 : 0;
 
     if (preset === 'overview') {
-      this.camDesiredPos.set(desktopDrawerShift, 10.6, 18.8);
-      this.camDesiredTarget.set(desktopDrawerShift, 2.25, -1.8);
+      this.camDesiredPos.set(desktopDrawerShift, 9.4, 19.2);
+      this.camDesiredTarget.set(desktopDrawerShift, 2.55, -1.8);
     } else if (preset === 'btc_core') {
       this.camDesiredPos.set(desktopDrawerShift * 0.5, 4.1, 5.8);
       this.camDesiredTarget.set(desktopDrawerShift * 0.5, 1.9, 0);
@@ -1769,6 +2090,7 @@ export class AgentWarRoomScene {
     this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown);
     this.renderer.domElement.addEventListener('pointerup', this.handlePointerUp);
     this.renderer.domElement.addEventListener('pointermove', this.handlePointerMove);
+    this.renderer.domElement.addEventListener('pointerleave', this.handlePointerLeave);
     this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
     this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored);
   }
@@ -1798,22 +2120,63 @@ export class AgentWarRoomScene {
     }
   };
 
+  private renderFrame(): void {
+    if (this.postProcess) {
+      this.postProcess.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
+
   private handleResize = (): void => {
     if (this.disposed) return;
     const width = Math.max(this.container.clientWidth, 320);
     const height = Math.max(this.container.clientHeight, 320);
+    const pr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
+    this.postProcess?.resize(width, height, pr);
     if (!this.contextLost && !this.pageHidden) {
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
     }
   };
 
   private updatePointerFromEvent(e: PointerEvent): void {
     const rect = this.renderer.domElement.getBoundingClientRect();
-    this.pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-    this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    const w = Math.max(rect.width, 1);
+    const h = Math.max(rect.height, 1);
+    this.pointer.x = ((e.clientX - rect.left) / w) * 2 - 1;
+    this.pointer.y = -((e.clientY - rect.top) / h) * 2 + 1;
+  }
+
+  private emitHoveredProjection(agentId: AgentId | null): void {
+    if (!this.onHoverAgentCb) return;
+    if (!agentId) {
+      this.onHoverAgentCb(null);
+      return;
+    }
+    const rig = this.agentRigs.get(agentId);
+    if (!rig) {
+      this.onHoverAgentCb(null);
+      return;
+    }
+    rig.screenWorldAnchor.getWorldPosition(_scratchProj);
+    _scratchProj.project(this.camera);
+    const box = clampSpatialTooltipCoords({
+      ndcX: _scratchProj.x,
+      ndcY: _scratchProj.y,
+      ndcZ: _scratchProj.z,
+      viewportWidth: this.container.clientWidth,
+      viewportHeight: this.container.clientHeight,
+    });
+    this.onHoverAgentCb({
+      agentId,
+      title: AGENT_SHORT_LABELS[agentId],
+      screenX: box.x,
+      screenY: box.y,
+      visible: box.visible,
+    });
   }
 
   private handlePointerMove = (e: PointerEvent): void => {
@@ -1825,8 +2188,21 @@ export class AgentWarRoomScene {
     this.raycaster.layers.set(1);
     this.raycaster.setFromCamera(this.pointer, this.camera);
     const hits = this.raycaster.intersectObjects(this.interactables, false);
-    this.hoveredAgentId = hits.length > 0 ? ((hits[0].object.userData.agentId as AgentId) ?? null) : null;
+    const nextHover =
+      hits.length > 0 ? ((hits[0].object.userData.agentId as AgentId) ?? null) : null;
+    if (nextHover !== this.hoveredAgentId) {
+      this.hoveredAgentId = nextHover;
+      this.emitHoveredProjection(nextHover);
+    }
     this.renderer.domElement.style.cursor = hits.length > 0 ? 'pointer' : 'grab';
+  };
+
+  private handlePointerLeave = (): void => {
+    if (this.hoveredAgentId !== null) {
+      this.hoveredAgentId = null;
+      this.emitHoveredProjection(null);
+    }
+    this.renderer.domElement.style.cursor = 'grab';
   };
 
   private handlePointerDown = (e: PointerEvent): void => {
@@ -1848,6 +2224,11 @@ export class AgentWarRoomScene {
       const hitData = hits[0].object.userData;
       if (hitData.preset === 'command_wall') {
         this.setCameraPreset('command_wall');
+        return;
+      }
+      if (hitData.preset === 'btc_core') {
+        this.onSelectAgentCb(null);
+        this.setCameraPreset('btc_core');
         return;
       }
       const agentId = hitData.agentId as AgentId | undefined;
@@ -1895,12 +2276,21 @@ export class AgentWarRoomScene {
 
       this.updateSceneKinematics(dt, camDt, elapsed);
       this.controls.update();
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
       this.renderCount++;
       this.renderer.domElement.dataset.frames = String(this.renderCount);
       this.renderer.domElement.dataset.calls = String(this.renderer.info.render.calls);
       this.renderer.domElement.dataset.camDist = this.controls.getDistance().toFixed(2);
       this.renderer.domElement.dataset.camPolar = this.controls.getPolarAngle().toFixed(2);
+      this.renderer.domElement.dataset.preset = this.currentPreset;
+      this.renderer.domElement.dataset.hologramLayer = this.syncState.hologramLayer ?? 'ALL';
+      this.renderer.domElement.dataset.director = this.syncState.aiDirector ? 'on' : 'off';
+      this.renderer.domElement.dataset.hoveredAgent = this.hoveredAgentId ?? '';
+
+      if (this.hoveredAgentId && nowMs - this.lastHoverEmitMs >= 110) {
+        this.lastHoverEmitMs = nowMs;
+        this.emitHoveredProjection(this.hoveredAgentId);
+      }
 
       if (this.isSoftwareGl) {
         this.afterDraw(tick);
@@ -2025,7 +2415,14 @@ export class AgentWarRoomScene {
         dt,
       );
 
-      // Role crest micro-animations
+      // Role crest & floating workstation glyph micro-animations
+      rig.holoGlyphGroup.rotation.y = elapsed * (isStageActive ? 1.8 : 0.7) * speedMult + phase;
+      rig.holoGlyphGroup.position.y = 2.38 + Math.sin(elapsed * 2.1 + phase) * 0.05;
+      const glyphScale = isStageActive || isSelected ? 1.24 : isHovered ? 1.12 : 1.0;
+      const nextGlyphScale = THREE.MathUtils.damp(rig.holoGlyphGroup.scale.x, glyphScale, 7, dt);
+      rig.holoGlyphGroup.scale.setScalar(nextGlyphScale);
+      rig.holoGlyphGroup.visible = (this.syncState.hologramLayer ?? 'ALL') !== 'MINIMAL';
+
       if (id === 'orderflow_radar' && rig.accentMeshes[2]) {
         rig.accentMeshes[2].rotation.z = elapsed * 1.4 * speedMult;
       }
@@ -2073,6 +2470,70 @@ export class AgentWarRoomScene {
     });
 
     // 4. Conduit & Live Debate Challenge Beams between Agents
+    const layerMode = this.syncState.hologramLayer ?? 'ALL';
+    this.depthGroup.visible = layerMode !== 'MINIMAL';
+    this.orbitGroup.visible = layerMode !== 'MINIMAL';
+
+    if (this.depthGroup.visible) {
+      const orderflowBoost = layerMode === 'ORDERFLOW' ? 1.35 : 1.0;
+      for (const slot of this.bidDepthTowers) {
+        const nextH = THREE.MathUtils.damp(slot.mesh.scale.y, slot.targetHeight * orderflowBoost, 6, dt);
+        slot.mesh.scale.y = nextH;
+        slot.mesh.position.y = 0.04 + nextH * 0.5;
+        slot.mat.emissiveIntensity = THREE.MathUtils.damp(
+          slot.mat.emissiveIntensity,
+          slot.targetIntensity * orderflowBoost,
+          6,
+          dt,
+        );
+      }
+      for (const slot of this.askDepthTowers) {
+        const nextH = THREE.MathUtils.damp(slot.mesh.scale.y, slot.targetHeight * orderflowBoost, 6, dt);
+        slot.mesh.scale.y = nextH;
+        slot.mesh.position.y = 0.04 + nextH * 0.5;
+        slot.mat.emissiveIntensity = THREE.MathUtils.damp(
+          slot.mat.emissiveIntensity,
+          slot.targetIntensity * orderflowBoost,
+          6,
+          dt,
+        );
+      }
+    }
+
+    if (this.orbitGroup.visible) {
+      const orbitOpacityMult = layerMode === 'ORDERFLOW' ? 1.15 : 0.88;
+      for (const slot of this.orbitRingSlots) {
+        slot.mesh.visible = slot.active || slot.mat.opacity > 0.02;
+        if (!slot.mesh.visible) continue;
+        slot.mesh.position.y = THREE.MathUtils.damp(slot.mesh.position.y, slot.targetY, 6, dt);
+        const s = THREE.MathUtils.damp(slot.mesh.scale.x, slot.targetScale, 6, dt);
+        slot.mesh.scale.set(s, s, 1);
+        slot.mat.opacity = THREE.MathUtils.damp(
+          slot.mat.opacity,
+          slot.active ? Math.min(0.92, slot.targetOpacity * orbitOpacityMult) : 0,
+          6,
+          dt,
+        );
+      }
+    }
+
+    // Smooth Rotunda architectural accent tinting toward regime / active position
+    if (this.archHandles) {
+      const archHex =
+        this.syncState.positionSide === 'LONG'
+          ? 0x10b981
+          : this.syncState.positionSide === 'SHORT'
+            ? 0xf43f5e
+            : this.syncState.cycle?.debate?.criticalVetoTriggered
+              ? 0xf59e0b
+              : 0x38bdf8;
+      _scratchColor.setHex(archHex);
+      this.archHandles.architecturalAccentMat.color.lerp(_scratchColor, Math.min(1, dt * 3));
+      this.archHandles.architecturalAccentMat.emissive.lerp(_scratchColor, Math.min(1, dt * 3));
+      this.archHandles.oculusRingMesh.rotation.z = elapsed * 0.06;
+    }
+
+    const conduitDim = layerMode === 'MINIMAL' ? 0.35 : 1.0;
     this.conduits.forEach((c, idx) => {
       const isHighlighted = c.from === activeStageAgent || c.to === activeStageAgent;
       const relatedTurn = debateTurns.find(
@@ -2099,13 +2560,13 @@ export class AgentWarRoomScene {
       c.material.emissive.lerp(_scratchColor, Math.min(1, dt * 6));
       c.material.emissiveIntensity = THREE.MathUtils.damp(
         c.material.emissiveIntensity,
-        targetIntensity,
+        targetIntensity * conduitDim,
         6,
         dt,
       );
       c.material.opacity = THREE.MathUtils.damp(
         c.material.opacity,
-        isHighlighted || relatedTurn?.stance === 'VETO_TRIGGER' ? 0.95 : 0.46,
+        (isHighlighted || relatedTurn?.stance === 'VETO_TRIGGER' ? 0.95 : 0.46) * conduitDim,
         6,
         dt,
       );
@@ -2114,6 +2575,7 @@ export class AgentWarRoomScene {
 
       for (const unit of this.pulseUnits) {
         if (unit.curveIndex !== idx) continue;
+        unit.mesh.visible = layerMode !== 'MINIMAL';
         unit.progress = (unit.progress + dt * unit.speed * speedMult * pulseTensionMult) % 1;
         c.curve.getPointAt(unit.progress, _scratchVec3);
         unit.mesh.position.copy(_scratchVec3);
@@ -2128,7 +2590,7 @@ export class AgentWarRoomScene {
     for (let i = 0; i < this.debateBeams.length; i++) {
       const beam = this.debateBeams[i];
       const turn = debateTurns[i];
-      if (!turn) {
+      if (!turn || layerMode === 'MINIMAL') {
         beam.mesh.visible = false;
         continue;
       }
@@ -2179,6 +2641,7 @@ export class AgentWarRoomScene {
     }
 
     if (this.ambientField) {
+      this.ambientField.visible = layerMode === 'ALL';
       this.ambientField.rotation.y = elapsed * 0.03;
     }
   }
@@ -2194,8 +2657,12 @@ export class AgentWarRoomScene {
     this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
     this.renderer.domElement.removeEventListener('pointerup', this.handlePointerUp);
     this.renderer.domElement.removeEventListener('pointermove', this.handlePointerMove);
+    this.renderer.domElement.removeEventListener('pointerleave', this.handlePointerLeave);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
+
+    this.postProcess?.dispose();
+    this.postProcess = null;
 
     this.scene.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {
@@ -2213,6 +2680,9 @@ export class AgentWarRoomScene {
       }
     });
 
+    this.archHandles?.textures.forEach((t) => t.dispose());
+    this.archHandles?.rectLights.forEach((l) => l.dispose());
+    this.archHandles = null;
     this.agentRigs.forEach((rig) => rig.screenTexture.dispose());
     this.masterWallTexture?.dispose();
     this.envTexture?.dispose();

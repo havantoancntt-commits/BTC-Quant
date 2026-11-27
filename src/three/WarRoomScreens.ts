@@ -5,6 +5,7 @@ import type {
   AgentSignal,
   AutoTradeProfile,
   Candle,
+  LiquidationHeatmapSummary,
   PendingAutoOrder,
   PipelineCycle,
   PipelineStage,
@@ -21,6 +22,8 @@ export interface ScreenRenderData {
   hasActivePosition: boolean;
   positionSide: 'LONG' | 'SHORT' | null;
   pendingAutoOrder?: PendingAutoOrder | null;
+  liquidationHeatmap?: LiquidationHeatmapSummary | null;
+  orderbookImbalanceRatio?: number;
   tradingTimeframe?: TimeframeKey;
   autoExecute?: boolean;
   autoTradeProfile?: AutoTradeProfile;
@@ -474,7 +477,31 @@ export function paintMasterCommandWall(
   );
   ctx.fillStyle = chgPct >= 0 ? '#34d399' : '#fb7185';
   ctx.font = '700 22px ui-monospace, SFMono-Regular, monospace';
-  ctx.fillText(`${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%`, leftX + 275, panelTop + 66);
+  ctx.fillText(`${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%`, leftX + 255, panelTop + 66);
+
+  // Live Orderbook Bid/Ask Imbalance micro-bar inside Left Panel header
+  const imbRatio = data.orderbookImbalanceRatio ?? ind?.orderbookImbalance ?? 0;
+  const bidShare = Math.min(0.85, Math.max(0.15, 0.5 + imbRatio * 0.5));
+  const obX = leftX + 388;
+  const obY = panelTop + 56;
+  const obW = leftW - 408;
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
+  ctx.textAlign = 'right';
+  ctx.fillText(
+    `DEPTH ${(bidShare * 100).toFixed(0)}% BID`,
+    leftX + leftW - 20,
+    panelTop + 47,
+  );
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#f43f5e';
+  ctx.beginPath();
+  ctx.roundRect(obX, obY, obW, 12, 4);
+  ctx.fill();
+  ctx.fillStyle = '#10b981';
+  ctx.beginPath();
+  ctx.roundRect(obX, obY, Math.max(8, obW * bidShare), 12, 4);
+  ctx.fill();
 
   // Candlestick plot box
   const chartX = leftX + 20;
@@ -934,10 +961,10 @@ export function paintMasterCommandWall(
         ? `SĂN PULLBACK MAKER (${pending.side}) @ $${pending.limitPrice.toLocaleString('en-US')} · TTL ${pending.barsRemaining}/${pending.expiresAfterBars}`
         : `RADAR VÀO LỆNH (${cycle?.autoEntryPlan?.status ?? 'SCAN'})`,
     rightX + 34,
-    footY + 28,
+    footY + 26,
   );
   ctx.fillStyle = '#e2e8f0';
-  ctx.font = '500 14px "Plus Jakarta Sans", system-ui, sans-serif';
+  ctx.font = '500 13px "Plus Jakarta Sans", system-ui, sans-serif';
   ctx.fillText(
     fitText(
       ctx,
@@ -947,8 +974,17 @@ export function paintMasterCommandWall(
       rightW - 72,
     ),
     rightX + 34,
-    footY + 62,
+    footY + 56,
   );
+
+  const liq = data.liquidationHeatmap;
+  const liqLine =
+    liq && liq.magnetIntensity > 0
+      ? `LIQ MAGNET: Short $${liq.nearestShortLiqPrice.toLocaleString('en-US')} · Long $${liq.nearestLongLiqPrice.toLocaleString('en-US')} (${liq.tacticalMode})`
+      : 'LIQ MAGNET: Đang thu thập bản đồ thanh lý đa khung...';
+  ctx.fillStyle = liq && liq.magnetIntensity >= 65 ? '#fbbf24' : '#38bdf8';
+  ctx.font = '600 12px ui-monospace, SFMono-Regular, monospace';
+  ctx.fillText(fitText(ctx, liqLine, rightW - 72), rightX + 34, footY + 86);
 
   texture.needsUpdate = true;
 }

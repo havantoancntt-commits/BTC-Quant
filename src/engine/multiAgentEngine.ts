@@ -1,4 +1,5 @@
 import { extractIndicators, getTimeframeMeta } from './indicators';
+import { computeMultiTimeframeLiquidationHeatmap } from './liquidationHeatmap';
 import {
   createInitialRiskAccountState,
   DEFAULT_SLIPPAGE_RATE,
@@ -22,6 +23,7 @@ import type {
   DebateChallenge,
   FeedHealthStatus,
   HtfContext,
+  LiquidationHeatmapSummary,
   ManualOrderPreFlight,
   ManualOrderResult,
   ManualOrderSidePreview,
@@ -798,6 +800,7 @@ export function evaluateLiquidityHunter(
   price: number,
   ind: TechnicalIndicators,
   now: number,
+  liquidationMap?: LiquidationHeatmapSummary,
 ): AgentSignal {
   const startMs = Date.now();
   if (!ind.dataValid || !Number.isFinite(price) || price <= 0) {
@@ -858,6 +861,23 @@ export function evaluateLiquidityHunter(
     evidence.push(`Vùng cầu/hỗ trợ ngay phía dưới (${distToSup.toFixed(1)}x ATR)`);
   }
 
+  if (liquidationMap && liquidationMap.clusters.length > 0) {
+    if (liquidationMap.tacticalMode === 'HUNT_RECLAIM') {
+      riskFlags.push('MAGNET_RECLAIM_ACTIVE');
+      if (ind.sweepSignal === 'BULL_SWEEP') bullScore += 12;
+      else if (ind.sweepSignal === 'BEAR_SWEEP') bearScore += 12;
+    } else if (liquidationMap.tacticalMode === 'AVOID_WICK_TRAP') {
+      if (liquidationMap.magnetSide === 'ABOVE_SHORTS') riskFlags.push('STOP_HUNT_TRAP_ABOVE');
+      else if (liquidationMap.magnetSide === 'BELOW_LONGS') riskFlags.push('STOP_HUNT_TRAP_BELOW');
+    } else if (liquidationMap.tacticalMode === 'MAGNET_PULL') {
+      if (liquidationMap.magnetSide === 'ABOVE_SHORTS') bullScore += 8;
+      else if (liquidationMap.magnetSide === 'BELOW_LONGS') bearScore += 8;
+    }
+    evidence.push(
+      `Liquidity Magnet $${liquidationMap.magnetPrice.toLocaleString('en-US')} (${liquidationMap.magnetDistancePct >= 0 ? '+' : ''}${liquidationMap.magnetDistancePct}%, ${liquidationMap.magnetIntensity}/100)`,
+    );
+  }
+
   let direction: VoteDirection = 'NEUTRAL';
   let confidence = 48;
   if (bullScore - bearScore >= 20) {
@@ -868,10 +888,13 @@ export function evaluateLiquidityHunter(
     confidence = Math.min(96, 54 + (bearScore - bullScore) * 0.52);
   }
 
+  const magnetTag = liquidationMap
+    ? ` · Magnet $${liquidationMap.magnetPrice.toLocaleString('en-US')} (${liquidationMap.magnetDistancePct >= 0 ? '+' : ''}${liquidationMap.magnetDistancePct}%)`
+    : '';
   const summary =
     ind.sweepSignal !== 'NONE' || ind.fvgSignal !== 'NONE'
-      ? `SMC ${direction} · Sweep ${ind.sweepSignal} · ${ind.fvgSignal} · Wick ${(ind.wickRejectionRatio * 100).toFixed(0)}%.`
-      : `Vùng thanh khoản cân bằng (POC $${ind.volumeProfile.poc.toFixed(0)}), chưa có FVG/Sweep nổi bật.`;
+      ? `SMC ${direction} · Sweep ${ind.sweepSignal} · ${ind.fvgSignal}${magnetTag}.`
+      : `Vùng thanh khoản POC $${ind.volumeProfile.poc.toFixed(0)}${magnetTag}.`;
 
   return {
     agentId: 'liquidity_hunter',
@@ -883,7 +906,12 @@ export function evaluateLiquidityHunter(
     summary,
     metrics: [
       { label: 'FVG', value: ind.fvgSignal === 'NONE' ? 'Không' : ind.fvgSignal },
-      { label: 'Wick Rej', value: `${(ind.wickRejectionRatio * 100).toFixed(0)}%` },
+      {
+        label: 'Magnet',
+        value: liquidationMap
+          ? `$${liquidationMap.magnetPrice.toLocaleString('en-US', { maximumFractionDigits: 0 })}`
+          : `${(ind.wickRejectionRatio * 100).toFixed(0)}%`,
+      },
       { label: 'Sweep', value: ind.sweepSignal === 'NONE' ? 'Sạch' : ind.sweepSignal },
     ],
     evidence,
@@ -1836,6 +1864,7 @@ export function conductAgentDebate(
   consensus: { direction: 'LONG' | 'SHORT' | 'NEUTRAL'; score: number; regimeWeightProfile?: string },
   config?: StrategyConfig,
   recentTrades?: ClosedTrade[],
+  liquidationMap?: LiquidationHeatmapSummary,
 ): AgentDebateSummary {
   const preDebateScore = consensus.score;
   const turns: DebateChallenge[] = [];
@@ -2030,6 +2059,40 @@ export function conductAgentDebate(
       title: `Hỗ trợ từ Vùng FVG (${ind.fvgSignal})`,
       argument: `Giá duy trì cấu trúc trên/dưới ${ind.fvgSignal} ủng hộ hướng ${side}. Cộng +5đ.`,
     });
+  } else if (liquidationMap && liquidationMap.clusters.length > 0) {
+    const trapSameWay =
+      liquidationMap.tacticalMode === 'AVOID_WICK_TRAP' &&
+      ((side === 'LONG' && liquidationMap.magnetSide === 'ABOVE_SHORTS') ||
+        (side === 'SHORT' && liquidationMap.magnetSide === 'BELOW_LONGS'));
+    if (trapSameWay) {
+      turns.push({
+        id: 'debate-liquidity-heatmap-trap',
+        challenger: 'liquidity_hunter',
+        target: 'PROPOSED_TRADE',
+        stance: 'CHALLENGE',
+        impactScore: -8,
+        title: `Né Bẫy Quét Râu Thanh lý Đa khung ($${liquidationMap.magnetPrice.toLocaleString('en-US')})`,
+        argument: `${liquidationMap.tacticalAdvice} Trừ -8đ để né điểm quét Stop-Hunt.`,
+      });
+    } else if (
+      liquidationMap.tacticalMode === 'HUNT_RECLAIM' ||
+      (liquidationMap.tacticalMode === 'MAGNET_PULL' &&
+        ((side === 'LONG' && liquidationMap.magnetSide === 'ABOVE_SHORTS') ||
+          (side === 'SHORT' && liquidationMap.magnetSide === 'BELOW_LONGS')))
+    ) {
+      turns.push({
+        id: 'debate-liquidity-magnet-align',
+        challenger: 'liquidity_hunter',
+        target: 'PROPOSED_TRADE',
+        stance: 'SUPPORT',
+        impactScore: 6,
+        title:
+          liquidationMap.tacticalMode === 'HUNT_RECLAIM'
+            ? 'Săn Hồi phục Sau Quét Thanh lý Đa khung'
+            : `Liquidity Magnet Hút Hướng ${side} ($${liquidationMap.magnetPrice.toLocaleString('en-US')})`,
+        argument: `${liquidationMap.tacticalAdvice} Cộng +6đ hội tụ thanh khoản.`,
+      });
+    }
   }
 
   // Turn 4: Regime Sentinel rejects statistical chase & noisy low-efficiency chop + ATR surge
@@ -2464,7 +2527,6 @@ export function runPipelineCycle(params: {
     volume: 0,
   };
   const tf = config.tradingTimeframe ?? '15m';
-  const tfMeta = getTimeframeMeta(tf);
   const effAuto = resolveEffectiveAutoStrategy(config);
   const price = Number.isFinite(lastCandle.close) && lastCandle.close > 0 ? lastCandle.close : 0;
   const indicators = extractIndicators(
@@ -2565,11 +2627,14 @@ export function runPipelineCycle(params: {
       } else {
         if (hitTp1 && pos.remainingBtc > 0) {
           const prevRemain = pos.remainingBtc;
-          const halfSize = Math.min(
-            prevRemain,
-            Number((prevRemain * 0.5).toFixed(4)),
-          );
-          if (halfSize > 0) {
+          const halfSize =
+            prevRemain >= 0.0002
+              ? Math.min(
+                  Number((prevRemain - 0.0001).toFixed(4)),
+                  Math.max(0.0001, Math.floor(prevRemain * 5000) / 10000),
+                )
+              : 0;
+          if (halfSize > 0 && prevRemain - halfSize >= 0.0001) {
             const partialExitFee = pos.takeProfit1 * halfSize * TAKER_FEE_RATE;
             const partialPnl =
               (isLong ? pos.takeProfit1 - pos.entryPrice : pos.entryPrice - pos.takeProfit1) *
@@ -2577,13 +2642,21 @@ export function runPipelineCycle(params: {
               partialExitFee;
             pos.realizedPartialPnl += partialPnl;
             pos.feesPaidUsd += partialExitFee;
-            pos.remainingBtc = Number(Math.max(0, prevRemain - halfSize).toFixed(4));
+            pos.remainingBtc = Number(Math.max(0.0001, prevRemain - halfSize).toFixed(4));
             pos.marginUsedUsd =
               prevRemain > 0
                 ? Number((pos.marginUsedUsd * (pos.remainingBtc / prevRemain)).toFixed(2))
                 : 0;
             pos.tp1Hit = true;
             updatedEquity += partialPnl;
+            if (config.useBreakEvenAfterTp1) {
+              pos.stopLoss = isLong
+                ? Number((pos.entryPrice * 1.0008).toFixed(2))
+                : Number((pos.entryPrice * 0.9992).toFixed(2));
+            }
+          } else {
+            // Micro-position (0.0001 BTC) cannot split further into two >=0.0001 lots: arm BE/trailing without zeroing remainingBtc
+            pos.tp1Hit = true;
             if (config.useBreakEvenAfterTp1) {
               pos.stopLoss = isLong
                 ? Number((pos.entryPrice * 1.0008).toFixed(2))
@@ -2663,11 +2736,19 @@ export function runPipelineCycle(params: {
     );
   }
 
-  // Step 2: Run 8-Agent Council Evaluation + Adversarial Cross-Examination Debate
+  // Step 2: Run 8-Agent Council Evaluation + Multi-Timeframe Liquidation Heatmap + Debate
+  const liquidationMap = computeMultiTimeframeLiquidationHeatmap({
+    candles,
+    price,
+    indicators,
+    timeframe: tf,
+    htfContext,
+    now,
+  });
   const macroSignal = evaluateMacroScout(price, indicators, regime, now, tf);
   const quantSignal = evaluateQuantAnalyst(price, indicators, now);
   const orderflowSignal = evaluateOrderflowRadar(price, indicators, now);
-  const liquiditySignal = evaluateLiquidityHunter(price, indicators, now);
+  const liquiditySignal = evaluateLiquidityHunter(price, indicators, now, liquidationMap);
   const regimeSignal = evaluateRegimeSentinel(price, indicators, regime, now);
 
   const consensus = computeConsensus(
@@ -2706,6 +2787,7 @@ export function runPipelineCycle(params: {
     consensus,
     config,
     recentTrades,
+    liquidationMap,
   );
   const calibratedScore = debate.postDebateScore;
 
@@ -2869,6 +2951,20 @@ export function runPipelineCycle(params: {
         const notional = Number((fillPrice * workingPendingOrder.sizeBtc).toFixed(2));
         const shift = fillPrice - workingPendingOrder.limitPrice;
 
+        const effLev = Math.max(1, workingPendingOrder.leverageUsed || 1);
+        const adjustedMargin = Number((notional / effLev).toFixed(2));
+        const adjustedLiqPrice =
+          workingPendingOrder.liquidationPrice !== null && effLev > 1
+            ? Number(
+                Math.max(
+                  0.01,
+                  isLongPending
+                    ? fillPrice * (1 - 1 / effLev + 0.005)
+                    : fillPrice * (1 + 1 / effLev - 0.005),
+                ).toFixed(2),
+              )
+            : null;
+
         updatedEquity -= makerFee;
         workingPosition = {
           id: workingPendingOrder.id,
@@ -2879,8 +2975,8 @@ export function runPipelineCycle(params: {
           initialStopLoss: Number(Math.max(0.01, workingPendingOrder.stopLoss + shift).toFixed(2)),
           takeProfit1: Number(Math.max(0.01, workingPendingOrder.takeProfit1 + shift).toFixed(2)),
           takeProfit2: Number(Math.max(0.01, workingPendingOrder.takeProfit2 + shift).toFixed(2)),
-          liquidationPrice: workingPendingOrder.liquidationPrice,
-          marginUsedUsd: workingPendingOrder.marginRequiredUsd,
+          liquidationPrice: adjustedLiqPrice,
+          marginUsedUsd: adjustedMargin,
           leverageUsed: workingPendingOrder.leverageUsed,
           sizeBtc: workingPendingOrder.sizeBtc,
           remainingBtc: workingPendingOrder.sizeBtc,
@@ -3207,6 +3303,7 @@ export function runPipelineCycle(params: {
       councilIntelligence,
       autoEntryPlan,
       pendingAutoOrder: workingPendingOrder,
+      liquidationMap,
       risk,
       actionTaken,
       actionNote,
@@ -3284,7 +3381,21 @@ function evaluateDirectionalManualPlan(params: {
   const isLimit = orderType === 'LIMIT';
   const validLimitInput =
     !isLimit || (limitPrice !== undefined && Number.isFinite(limitPrice) && limitPrice > 0);
-  const effectiveEntryOverride = isLimit && validLimitInput && limitPrice ? limitPrice : undefined;
+  const limitDeviationExceeded =
+    isLimit &&
+    validLimitInput &&
+    limitPrice !== undefined &&
+    price > 0 &&
+    Math.abs(limitPrice - price) / price > 0.25;
+  const isRestingMaker =
+    isLimit &&
+    validLimitInput &&
+    limitPrice !== undefined &&
+    price > 0 &&
+    ((side === 'LONG' && limitPrice < price) || (side === 'SHORT' && limitPrice > price));
+  // Resting Maker orders anchor entry/SL/TP to limitPrice; Marketable Limit executes immediately at market price (matching server exchangeExecutor)
+  const effectiveEntryOverride =
+    isLimit && validLimitInput && isRestingMaker && limitPrice ? limitPrice : undefined;
   const evalPrice = effectiveEntryOverride ?? price;
 
   const strategySignal = evaluateStrategyArchitect(
@@ -3344,6 +3455,12 @@ function evaluateDirectionalManualPlan(params: {
       vetoCodes.unshift('INVALID_LIMIT_PRICE');
     }
     vetoReason = 'Giá Limit phải lớn hơn 0 USDT.';
+  } else if (limitDeviationExceeded) {
+    if (!vetoCodes.includes('LIMIT_PRICE_OUT_OF_RANGE')) {
+      vetoCodes.unshift('LIMIT_PRICE_OUT_OF_RANGE');
+    }
+    vetoReason =
+      'VETO: Giá Limit lệch quá 25% so với giá thị trường — kích hoạt khiên chống nhập nhầm giá (Fat-Finger).';
   } else if (spotShortBlocked) {
     if (!vetoCodes.includes('SPOT_SHORT_UNSUPPORTED')) {
       vetoCodes.unshift('SPOT_SHORT_UNSUPPORTED');
@@ -3352,13 +3469,13 @@ function evaluateDirectionalManualPlan(params: {
       'Thị trường Spot 1x không hỗ trợ bán khống (SHORT) khi chưa giữ BTC — hãy chuyển sang Futures hoặc đặt lệnh Mua.';
   }
 
-  const approved = Boolean(risk.approved && risk.positionSizeBtc > 0 && validLimitInput && !spotShortBlocked);
-  const isRestingMaker =
-    isLimit &&
-    effectiveEntryOverride !== undefined &&
-    price > 0 &&
-    ((side === 'LONG' && effectiveEntryOverride < price) ||
-      (side === 'SHORT' && effectiveEntryOverride > price));
+  const approved = Boolean(
+    risk.approved &&
+      risk.positionSizeBtc > 0 &&
+      validLimitInput &&
+      !limitDeviationExceeded &&
+      !spotShortBlocked,
+  );
 
   const isLong = side === 'LONG';
   const effectiveSlipRate = isLimit && isRestingMaker ? 0 : slippageRate;
@@ -3753,7 +3870,18 @@ export function closePositionAtMarket(params: {
   } = params;
 
   const isLong = position.side === 'LONG';
-  const isPartial = closeRatio > 0 && closeRatio < 1 && !position.tp1Hit;
+  const closeBtcCandidate = Math.min(
+    position.remainingBtc,
+    Number((position.remainingBtc * closeRatio).toFixed(4)),
+  );
+  const remainBtcCandidate = Number(Math.max(0, position.remainingBtc - closeBtcCandidate).toFixed(4));
+  const isPartial =
+    closeRatio > 0 &&
+    closeRatio < 1 &&
+    !position.tp1Hit &&
+    position.remainingBtc >= 0.0002 &&
+    closeBtcCandidate > 0 &&
+    remainBtcCandidate >= 0.0001;
   const slipImpact = exitPrice * slippageRate;
   const effectiveExit = isLong ? exitPrice - slipImpact : exitPrice + slipImpact;
   const priceDiff = isLong
@@ -3761,11 +3889,8 @@ export function closePositionAtMarket(params: {
     : position.entryPrice - effectiveExit;
 
   if (isPartial) {
-    const closeBtc = Math.min(
-      position.remainingBtc,
-      Number((position.remainingBtc * closeRatio).toFixed(4)),
-    );
-    const remainBtc = Number(Math.max(0, position.remainingBtc - closeBtc).toFixed(4));
+    const closeBtc = closeBtcCandidate;
+    const remainBtc = remainBtcCandidate;
     const exitFee = effectiveExit * closeBtc * TAKER_FEE_RATE;
     const exitSlip = slipImpact * closeBtc;
     const partialPnl = priceDiff * closeBtc - exitFee;
@@ -3825,10 +3950,10 @@ export function closePositionAtMarket(params: {
     ? exitPrice - position.entryPrice
     : position.entryPrice - exitPrice;
   const remainGross = grossDiff * position.remainingBtc;
-  const partialGross = position.tp1Hit
-    ? (isLong ? position.takeProfit1 - position.entryPrice : position.entryPrice - position.takeProfit1) *
-      Math.max(0, position.sizeBtc - position.remainingBtc)
-    : 0;
+  const partialGross =
+    position.tp1Hit && position.remainingBtc < position.sizeBtc
+      ? position.realizedPartialPnl + position.feesPaidUsd
+      : 0;
 
   const updatedEquity = Number((equity + remainPnl).toFixed(2));
   const closedTrade = buildClosedTradeRecord({

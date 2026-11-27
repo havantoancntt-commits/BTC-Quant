@@ -439,6 +439,7 @@ export interface PipelineCycle {
   councilIntelligence?: CouncilIntelligenceSummary;
   autoEntryPlan?: AutoEntryPlan;
   pendingAutoOrder?: PendingAutoOrder | null;
+  liquidationMap?: LiquidationHeatmapSummary;
   risk: RiskEvaluation;
   actionTaken: 'OPEN_LONG' | 'OPEN_SHORT' | 'STAGE_PULLBACK_LIMIT' | 'HOLD_POSITION' | 'VETO_SKIP' | 'NO_SETUP';
   actionNote: string;
@@ -897,3 +898,126 @@ export interface ExchangeVerificationResult {
   statusCode: number | null;
   detail: string;
 }
+
+export type LiquidationClusterSide = 'SHORT_LIQ' | 'LONG_LIQ';
+
+export type LiquidationTacticalMode =
+  | 'HUNT_RECLAIM'
+  | 'AVOID_WICK_TRAP'
+  | 'MAGNET_PULL'
+  | 'NEUTRAL_EQUILIBRIUM';
+
+export interface LiquidationPoolCluster {
+  id: string;
+  side: LiquidationClusterSide;
+  leverageTier: '100x' | '50x' | '25x' | '10x';
+  priceLow: number;
+  priceHigh: number;
+  midPrice: number;
+  distancePct: number; // Signed distance from spot (%): positive above spot, negative below spot
+  intensity: number; // 0-100 normalized cluster heat
+  estimatedPoolUsdM: number; // Structural liquidity density estimate ($M)
+  touchesCount: number;
+  timeframeAnchor: TimeframeKey;
+  isMagnet: boolean;
+  sourceNote: string;
+}
+
+export interface MultiTimeframeLiqRow {
+  timeframe: TimeframeKey;
+  label: string;
+  bias: 'LONG' | 'SHORT' | 'NEUTRAL';
+  nearestShortLiqPrice: number;
+  nearestLongLiqPrice: number;
+  shortDistPct: number;
+  longDistPct: number;
+  shortIntensity: number;
+  longIntensity: number;
+  stopHuntRisk: 'EXTREME' | 'ELEVATED' | 'BALANCED';
+  agentActionNote: string;
+}
+
+export interface LiquidationHeatmapSummary {
+  spotPrice: number;
+  timeframe: TimeframeKey;
+  magnetPrice: number;
+  magnetSide: 'ABOVE_SHORTS' | 'BELOW_LONGS' | 'BALANCED';
+  magnetDistancePct: number;
+  magnetIntensity: number;
+  nearestShortLiqPrice: number;
+  nearestLongLiqPrice: number;
+  sweepProbabilityPct: number;
+  fundingCrowdSkew: 'LONG_CROWDED' | 'SHORT_CROWDED' | 'BALANCED';
+  tacticalMode: LiquidationTacticalMode;
+  tacticalAdvice: string;
+  sourceKind: 'FUTURES_OI_DEPTH' | 'SPOT_ORDERBOOK_STRUCTURAL' | 'CANDLE_SWING_STRUCTURAL';
+  clusters: LiquidationPoolCluster[]; // Sorted descending by midPrice
+  timeframeMatrix: MultiTimeframeLiqRow[];
+  updatedAt: number;
+}
+
+export type WalkForwardDriftStatus =
+  | 'HEALTHY_ALPHA'
+  | 'MILD_DRIFT'
+  | 'ALPHA_DECAY_ALERT'
+  | 'INSUFFICIENT_DATA';
+
+export interface WalkForwardWindowTelemetry {
+  windowIndex: number;
+  label: string;
+  candlesCount: number;
+  tradesCount: number;
+  winRatePct: number;
+  profitFactor: number;
+  expectancyR: number;
+  netProfitUsd: number;
+  maxDrawdownPct: number;
+  buyHoldReturnPct: number;
+  alphaVsBuyHoldPct: number;
+  dominantRegime: MarketRegime | 'Chưa phân pha';
+}
+
+export interface AgentWeightCandidateSummary {
+  id: 'current' | 'trend_macro' | 'smc_liquidity' | 'chop_shield';
+  name: string;
+  rationale: string;
+  weights: {
+    macro_scout: number;
+    quant_analyst: number;
+    orderflow_radar: number;
+    liquidity_hunter: number;
+    regime_sentinel: number;
+  };
+  minConsensusScore: number;
+  inSampleTrades: number;
+  inSampleExpectancyR: number;
+  oosTrades: number;
+  oosWinRatePct: number;
+  oosProfitFactor: number;
+  oosExpectancyR: number;
+  oosNetProfitUsd: number;
+  oosMaxDrawdownPct: number;
+  compositeScore: number;
+}
+
+export interface WalkForwardCalibrationReport {
+  available: boolean;
+  candlesEvaluated: number;
+  driftStatus: WalkForwardDriftStatus;
+  driftHeadline: string;
+  driftNotes: string;
+  expectancySlopeR: number; // Late windows avg ExpectancyR - Early windows avg ExpectancyR
+  winRateDriftPct: number; // Late windows avg WinRate - Early windows avg WinRate
+  earlyDominantRegime: MarketRegime | 'Chưa phân pha';
+  latestDominantRegime: MarketRegime | 'Chưa phân pha';
+  regimeShifted: boolean;
+  windows: WalkForwardWindowTelemetry[];
+  candidates: AgentWeightCandidateSummary[];
+  currentCandidate: AgentWeightCandidateSummary;
+  recommendedCandidate: AgentWeightCandidateSummary;
+  hasBetterCalibration: boolean;
+  oosExpectancyDeltaR: number;
+  oosWinRateDeltaPct: number;
+  oosNetProfitDeltaUsd: number;
+}
+
