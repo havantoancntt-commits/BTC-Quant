@@ -18,6 +18,8 @@ import {
 import {
   buildExchangeHtfContext,
   computeFeedHealthStatus,
+  fetchMultiAssetCorrelationMatrix,
+  fetchRealTimeVolatilityIndex,
   validateOrderbookTop,
 } from './marketDataService';
 import { QuantRepository, redactSensitiveText } from './repository';
@@ -917,6 +919,47 @@ test('HTTP Server API: RBAC/CSRF Auth, CORS Allowlist, Readiness/MarketHealth, S
     assert.throws(() => {
       repo.backupTo('/etc/aegis-escape-backup.sqlite');
     }, /escapes|must reside/i);
+
+    // 17. GET /api/market/correlations returns computed symmetric 5x5 matrix report cleanly
+    const corrRes = await requestJson('/api/market/correlations?interval=1h&window=48');
+    assert.equal(corrRes.status, 200);
+    assert.equal(corrRes.data.ok, true);
+    assert.equal(corrRes.data.report.timeframe, '1h');
+    assert.equal(corrRes.data.report.lookbackBars, 48);
+    assert.equal(corrRes.data.report.matrix.length, 5);
+    assert.equal(corrRes.data.report.matrix[0][0].r, 1);
+    assert.equal(corrRes.data.report.matrix[0][1].r, corrRes.data.report.matrix[1][0].r);
+
+    // 18. GET /api/market/volatility-index & autoAdjustSlTpByVolatility persistence
+    const volRes = await requestJson('/api/market/volatility-index');
+    assert.equal(volRes.status, 200);
+    assert.equal(volRes.data.ok, true);
+    assert.ok(volRes.data.report.currentRviScore >= 4 && volRes.data.report.currentRviScore <= 100);
+    assert.ok(volRes.data.report.series.length > 20);
+
+    const toggleOffCfg = await requestJson(
+      '/api/config',
+      'PUT',
+      { autoAdjustSlTpByVolatility: false },
+      opHeaders,
+    );
+    assert.equal(toggleOffCfg.status, 200);
+    assert.equal(toggleOffCfg.data.config.autoAdjustSlTpByVolatility, false);
+
+    const volOffRes = await requestJson('/api/market/volatility-index');
+    assert.equal(volOffRes.status, 200);
+    assert.equal(volOffRes.data.report.adjustment.enabled, false);
+    assert.equal(volOffRes.data.report.adjustment.slMultiplier, 1);
+
+    // 19. GET /api/market/pnl-distribution returns multi-timeframe volatility trade ledger + caches cleanly
+    const pnlDistRes = await requestJson('/api/market/pnl-distribution?venue=BINANCE_SPOT&activeTf=15m');
+    assert.equal(pnlDistRes.status, 200);
+    assert.equal(pnlDistRes.data.ok, true);
+    assert.deepEqual(pnlDistRes.data.timeframes, ['5m', '15m', '1h', '4h', '1d']);
+    assert.ok(Array.isArray(pnlDistRes.data.samples) && pnlDistRes.data.samples.length > 0);
+    const pnlDistCached = await requestJson('/api/market/pnl-distribution?venue=BINANCE_SPOT&activeTf=15m');
+    assert.equal(pnlDistCached.status, 200);
+    assert.equal(pnlDistCached.data.cached, true);
   } finally {
     marketHub.stop();
     server.closeAllConnections?.();
@@ -1058,4 +1101,199 @@ test('MultiExchangeHub: Deterministic Top-6 Exchange Signers, Secret Non-Exposur
     if (prevOkxPass !== undefined) process.env.OKX_PASSPHRASE = prevOkxPass;
   }
 });
+
+test('fetchMultiAssetCorrelationMatrix computes EXCHANGE_KLINES correlations from Binance REST rows and cleanly falls back on network failure', async () => {
+  const pastNow = Date.now() - 120_000;
+  const makeKlines = (mult: number, base: number) =>
+    Array.from({ length: 30 }, (_, i) => {
+      const openTime = pastNow - (30 - i) * 900_000;
+      const closeTime = openTime + 899_999;
+      const drift = Math.sin(i * 0.55) * 0.015 * mult + i * 0.002 * mult;
+      const close = Number((base * Math.exp(drift)).toFixed(4));
+      return [openTime, String(close), String(close), String(close), String(close), '100', closeTime];
+    });
+
+  const liveMockFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('symbol=BTCUSDT')) return new Response(JSON.stringify(makeKlines(1.0, 92000)), { status: 200 });
+    if (url.includes('symbol=ETHUSDT')) return new Response(JSON.stringify(makeKlines(0.95, 3200)), { status: 200 });
+    if (url.includes('symbol=SOLUSDT')) return new Response(JSON.stringify(makeKlines(1.25, 210)), { status: 200 });
+    if (url.includes('symbol=BNBUSDT')) return new Response(JSON.stringify(makeKlines(0.7, 640)), { status: 200 });
+    if (url.includes('symbol=XRPUSDT')) return new Response(JSON.stringify(makeKlines(-0.8, 1.5)), { status: 200 });
+    return new Response(JSON.stringify([]), { status: 404 });
+  }) as unknown as typeof fetch;
+
+  const liveReport = await fetchMultiAssetCorrelationMatrix({
+    interval: '15m',
+    lookbackBars: 24,
+    fetchImpl: liveMockFetch,
+  });
+  assert.equal(liveReport.dataStatus, 'EXCHANGE_KLINES');
+  assert.ok(liveReport.ethBtcCorrelation > 0.99);
+  assert.ok(liveReport.solBtcCorrelation > 0.99);
+  assert.ok(liveReport.matrix[0][4].r < -0.95);
+
+  const failingFetch = (async () => {
+    throw new Error('Network unreachable');
+  }) as unknown as typeof fetch;
+  const fallbackReport = await fetchMultiAssetCorrelationMatrix({
+    interval: '4h',
+    lookbackBars: 32,
+    fetchImpl: failingFetch,
+  });
+  assert.equal(fallbackReport.dataStatus, 'SIMULATED_MODEL');
+  assert.equal(fallbackReport.timeframe, '4h');
+  assert.equal(fallbackReport.matrix.length, 5);
+});
+
+test('fetchRealTimeVolatilityIndex builds 1H RVI from mocked 1m Binance klines and falls back on error', async () => {
+  const pastNow = Date.now() - 120_000;
+  const rows1m = Array.from({ length: 75 }, (_, i) => {
+    const openTime = pastNow - (75 - i) * 60_000;
+    const closeTime = openTime + 59_999;
+    const base = 92000 + Math.sin(i * 0.4) * 260;
+    const high = base * 1.0022;
+    const low = base * 0.9978;
+    return [openTime, String(base), String(high), String(low), String(base + 45), '85', closeTime];
+  });
+
+  const liveMockFetch = (async () => new Response(JSON.stringify(rows1m), { status: 200 })) as unknown as typeof fetch;
+  const liveVol = await fetchRealTimeVolatilityIndex({
+    venue: 'BINANCE_SPOT',
+    autoAdjustEnabled: true,
+    slAtrMult: 1.5,
+    effectiveMinRr: 2.0,
+    fetchImpl: liveMockFetch,
+  });
+  assert.equal(liveVol.dataStatus, 'EXCHANGE_1M_KLINES');
+  assert.ok(liveVol.series.length >= 50);
+  assert.ok(liveVol.currentRviScore >= 30);
+
+  const failingFetch = (async () => {
+    throw new Error('offline');
+  }) as unknown as typeof fetch;
+  const proxyVol = await fetchRealTimeVolatilityIndex({
+    venue: 'BINANCE_SPOT',
+    autoAdjustEnabled: true,
+    fetchImpl: failingFetch,
+  });
+  assert.equal(proxyVol.dataStatus, 'CANDLE_PROXY');
+  assert.ok(proxyVol.series.length >= 50);
+});
+
+test('Server audit: PUT /api/config syncs initialCapital on clean session, /api/health lists 8 Agents, and /api/execution/order rolls over stale UTC daily loss window', async () => {
+  const { app, repo } = createQuantServerApp({
+    dbPath: ':memory:',
+    startMarketFeeds: false,
+    sessionSecret: 'test-audit-secret',
+  });
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const port = (server.address() as AddressInfo).port;
+  const reqJson = (
+    urlPath: string,
+    method = 'GET',
+    body?: unknown,
+    extraHeaders: Record<string, string> = {},
+  ) =>
+    new Promise<{ status: number; data: any }>((resolve, reject) => {
+      const payload = body !== undefined ? JSON.stringify(body) : undefined;
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: urlPath,
+          method,
+          agent: false,
+          headers: {
+            ...(payload
+              ? {
+                  'Content-Type': 'application/json',
+                  'Content-Length': Buffer.byteLength(payload).toString(),
+                }
+              : {}),
+            Connection: 'close',
+            ...extraHeaders,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(Buffer.from(c)));
+          res.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8');
+            resolve({ status: res.statusCode ?? 0, data: raw ? JSON.parse(raw) : {} });
+          });
+        },
+      );
+      req.on('error', reject);
+      if (payload) req.write(payload);
+      req.end();
+    });
+
+  try {
+    const sess = await reqJson('/api/auth/session');
+    assert.equal(sess.status, 200);
+    const opHeaders = {
+      'X-Session-Token': sess.data.sessionToken,
+      'X-CSRF-Token': sess.data.csrfToken,
+    };
+
+    // 1. /api/health reports 8 Agents
+    const healthRes = await reqJson('/api/health');
+    assert.equal(healthRes.status, 200);
+    assert.ok(
+      String(healthRes.data.dependencies.agentEngine.detail).includes('8 Agents'),
+      'agentEngine health detail must reflect 8 Agents',
+    );
+
+    // 2. PUT /api/config updates initialCapital & syncs clean SQLite accountState
+    const cfgRes = await reqJson(
+      '/api/config',
+      'PUT',
+      { initialCapital: 250000 },
+      opHeaders,
+    );
+    assert.equal(cfgRes.status, 200);
+    assert.equal(cfgRes.data.config.initialCapital, 250000);
+    assert.equal(cfgRes.data.accountState?.equity, 250000);
+
+    const stateRes = await reqJson('/api/state');
+    assert.equal(stateRes.data.accountState.equity, 250000);
+    assert.equal(stateRes.data.accountState.dailyStartEquity, 250000);
+
+    // 3. Stale UTC yesterday daily loss must roll over before Risk Gate blocks today's order
+    const currAcc = repo.getAccountState();
+    repo.saveAccountState({
+      ...currAcc,
+      lastDayKey: '2020-01-01',
+      dailyPnlUsd: -50000,
+    });
+
+    const orderRes = await reqJson(
+      '/api/execution/order',
+      'POST',
+      {
+        clientOrderId: 'ORD-UTC-ROLLOVER-01',
+        mode: 'PAPER',
+        venue: 'BINANCE_SPOT',
+        side: 'BUY',
+        positionSide: 'LONG',
+        orderType: 'MARKET',
+        qtyBtc: 0.05,
+        referencePrice: 92000,
+      },
+      opHeaders,
+    );
+    assert.equal(orderRes.status, 200, 'Order must pass after stale UTC day rollover');
+    assert.equal(orderRes.data.ok, true);
+    assert.equal(repo.getAccountState().dailyPnlUsd, 0);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+
+
+
 

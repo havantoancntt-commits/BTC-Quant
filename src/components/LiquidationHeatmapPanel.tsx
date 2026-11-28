@@ -1,5 +1,9 @@
 import { useMemo, useState } from 'react';
-import { computeMultiTimeframeLiquidationHeatmap } from '../engine/liquidationHeatmap';
+import {
+  computeMultiTimeframeLiquidationHeatmap,
+  formatPreciseZoneOrderLevels,
+  isLiquidationZoneApproachingHighDensity,
+} from '../engine/liquidationHeatmap';
 import type {
   Candle,
   FuturesMarketMetrics,
@@ -66,6 +70,7 @@ export function LiquidationHeatmapPanel({
   orderbookAsks,
 }: LiquidationHeatmapPanelProps) {
   const [scope, setScope] = useState<HeatmapFilterScope>('ALL');
+  const [hoveredClusterId, setHoveredClusterId] = useState<string | null>(null);
 
   const resolvedMap = useMemo(() => {
     if (heatmap && heatmap.clusters.length > 0) return heatmap;
@@ -228,41 +233,102 @@ export function LiquidationHeatmapPanel({
 
               {shortRows.map((c) => {
                 const highlighted = activeScopeMatch(c.timeframeAnchor);
+                const isApproachingPulse = isLiquidationZoneApproachingHighDensity({
+                  density: c.intensity,
+                  distancePct: c.distancePct,
+                });
+                const isHovered = hoveredClusterId === c.id;
+                const isHighDensity = c.intensity >= 68;
+                const precise = formatPreciseZoneOrderLevels({
+                  side: c.side,
+                  midPrice: c.midPrice,
+                  priceLow: c.priceLow,
+                  priceHigh: c.priceHigh,
+                  spotPrice: resolvedMap.spotPrice,
+                  density: c.intensity,
+                });
                 return (
                   <div
                     key={c.id}
-                    className={`grid grid-cols-12 items-center gap-2 py-1.5 px-2.5 rounded transition-opacity ${
+                    tabIndex={0}
+                    data-testid={`liq-cluster-row-${c.id}`}
+                    data-approaching-pulse={isApproachingPulse ? 'true' : 'false'}
+                    data-high-density={isHighDensity ? 'true' : 'false'}
+                    onMouseEnter={() => setHoveredClusterId(c.id)}
+                    onMouseLeave={() => setHoveredClusterId((prev) => (prev === c.id ? null : prev))}
+                    onFocus={() => setHoveredClusterId(c.id)}
+                    onBlur={() => setHoveredClusterId((prev) => (prev === c.id ? null : prev))}
+                    className={`rounded transition-all outline-none focus-visible:ring-1 focus-visible:ring-amber-400 ${
                       highlighted ? 'opacity-100' : 'opacity-35'
-                    } ${c.isMagnet ? 'bg-rose-500/10 border border-rose-400/35' : 'hover:bg-white/3'}`}
+                    } ${
+                      isApproachingPulse
+                        ? 'liq-zone-pulse-short bg-rose-500/14 border border-rose-400/55'
+                        : isHovered
+                          ? 'bg-rose-500/12 border border-rose-400/45'
+                          : c.isMagnet
+                            ? 'bg-rose-500/10 border border-rose-400/35'
+                            : 'hover:bg-white/3'
+                    }`}
                   >
-                    <div className="col-span-4 flex items-center gap-2">
-                      <span className="text-rose-300 font-semibold">
-                        ${c.midPrice.toLocaleString('en-US', { maximumFractionDigits: 0 })}
-                      </span>
-                      <span className="text-[11px] text-slate-400">
-                        {c.leverageTier} · {c.timeframeAnchor}
-                      </span>
-                    </div>
-                    <div className="col-span-5 flex items-center gap-2">
-                      <div className="flex-1 h-2 bg-slate-800/80 rounded-sm overflow-hidden">
-                        <div
-                          className="h-full bg-gradient-to-r from-amber-500/80 to-rose-500"
-                          style={{ width: `${c.intensity}%` }}
-                        />
+                    <div className="grid grid-cols-12 items-center gap-2 py-1.5 px-2.5">
+                      <div className="col-span-4 flex items-center gap-2 min-w-0">
+                        {isApproachingPulse && (
+                          <span
+                            aria-label="Giá đang tiếp cận vùng thanh lý mật độ cao"
+                            className="w-2 h-2 rounded-full bg-rose-400 animate-ping shrink-0"
+                          />
+                        )}
+                        <span
+                          data-testid={`liq-row-price-${c.id}`}
+                          className="text-rose-300 font-semibold whitespace-nowrap"
+                        >
+                          {isHovered
+                            ? precise.midFormatted
+                            : `$${c.midPrice.toLocaleString('en-US', { maximumFractionDigits: 0 })}`}
+                        </span>
+                        <span className="text-[11px] text-slate-400 truncate">
+                          {c.leverageTier} · {c.timeframeAnchor}
+                        </span>
                       </div>
-                      <span className="text-[11px] text-rose-300 w-8 text-right">
-                        {c.intensity}%
-                      </span>
+                      <div className="col-span-5 flex items-center gap-2">
+                        <div className="flex-1 h-2 bg-slate-800/80 rounded-sm overflow-hidden">
+                          <div
+                            className={`h-full bg-gradient-to-r from-amber-500/80 to-rose-500 ${
+                              isApproachingPulse ? 'animate-pulse' : ''
+                            }`}
+                            style={{ width: `${c.intensity}%` }}
+                          />
+                        </div>
+                        <span className="text-[11px] text-rose-300 w-8 text-right">
+                          {c.intensity}%
+                        </span>
+                      </div>
+                      <div className="col-span-3 text-right flex items-center justify-end gap-1.5">
+                        {c.isMagnet && (
+                          <span className="text-[10px] font-bold text-amber-300">MAGNET</span>
+                        )}
+                        <span className="text-[11px] text-slate-300">
+                          ~${c.estimatedPoolUsdM}M
+                        </span>
+                        <span className="text-[11px] text-rose-400">+{c.distancePct}%</span>
+                      </div>
                     </div>
-                    <div className="col-span-3 text-right flex items-center justify-end gap-1.5">
-                      {c.isMagnet && (
-                        <span className="text-[10px] font-bold text-amber-300">MAGNET</span>
-                      )}
-                      <span className="text-[11px] text-slate-300">
-                        ~${c.estimatedPoolUsdM}M
-                      </span>
-                      <span className="text-[11px] text-rose-400">+{c.distancePct}%</span>
-                    </div>
+                    {isHovered && (
+                      <div
+                        data-testid="liq-hover-precision-card"
+                        className="mx-2.5 mb-2 px-2.5 py-1.5 rounded bg-[#070B12] border border-rose-400/35 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px]"
+                      >
+                        <span className="text-rose-200 font-semibold">
+                          {isHighDensity ? 'HIGH-DENSITY · ' : ''}Dải: {precise.lowFormatted} – {precise.highFormatted}
+                        </span>
+                        <span className="text-slate-300">
+                          Lõi: <strong className="text-rose-300">{precise.midFormatted}</strong> ({precise.deltaUsdFormatted})
+                        </span>
+                        <span className="text-amber-300">
+                          Limit TP/Fade: <strong>{precise.frontRunFormatted}</strong> · Thoát SL: <strong>{precise.clearanceStopFormatted}</strong>
+                        </span>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -279,41 +345,102 @@ export function LiquidationHeatmapPanel({
 
               {longRows.map((c) => {
                 const highlighted = activeScopeMatch(c.timeframeAnchor);
+                const isApproachingPulse = isLiquidationZoneApproachingHighDensity({
+                  density: c.intensity,
+                  distancePct: c.distancePct,
+                });
+                const isHovered = hoveredClusterId === c.id;
+                const isHighDensity = c.intensity >= 68;
+                const precise = formatPreciseZoneOrderLevels({
+                  side: c.side,
+                  midPrice: c.midPrice,
+                  priceLow: c.priceLow,
+                  priceHigh: c.priceHigh,
+                  spotPrice: resolvedMap.spotPrice,
+                  density: c.intensity,
+                });
                 return (
                   <div
                     key={c.id}
-                    className={`grid grid-cols-12 items-center gap-2 py-1.5 px-2.5 rounded transition-opacity ${
+                    tabIndex={0}
+                    data-testid={`liq-cluster-row-${c.id}`}
+                    data-approaching-pulse={isApproachingPulse ? 'true' : 'false'}
+                    data-high-density={isHighDensity ? 'true' : 'false'}
+                    onMouseEnter={() => setHoveredClusterId(c.id)}
+                    onMouseLeave={() => setHoveredClusterId((prev) => (prev === c.id ? null : prev))}
+                    onFocus={() => setHoveredClusterId(c.id)}
+                    onBlur={() => setHoveredClusterId((prev) => (prev === c.id ? null : prev))}
+                    className={`rounded transition-all outline-none focus-visible:ring-1 focus-visible:ring-amber-400 ${
                       highlighted ? 'opacity-100' : 'opacity-35'
-                    } ${c.isMagnet ? 'bg-emerald-500/10 border border-emerald-400/35' : 'hover:bg-white/3'}`}
+                    } ${
+                      isApproachingPulse
+                        ? 'liq-zone-pulse-long bg-emerald-500/14 border border-emerald-400/55'
+                        : isHovered
+                          ? 'bg-emerald-500/12 border border-emerald-400/45'
+                          : c.isMagnet
+                            ? 'bg-emerald-500/10 border border-emerald-400/35'
+                            : 'hover:bg-white/3'
+                    }`}
                   >
-                    <div className="col-span-4 flex items-center gap-2">
-                      <span className="text-emerald-300 font-semibold">
-                        ${c.midPrice.toLocaleString('en-US', { maximumFractionDigits: 0 })}
-                      </span>
-                      <span className="text-[11px] text-slate-400">
-                        {c.leverageTier} · {c.timeframeAnchor}
-                      </span>
-                    </div>
-                    <div className="col-span-5 flex items-center gap-2">
-                      <div className="flex-1 h-2 bg-slate-800/80 rounded-sm overflow-hidden">
-                        <div
-                          className="h-full bg-gradient-to-r from-cyan-500/80 to-emerald-500"
-                          style={{ width: `${c.intensity}%` }}
-                        />
+                    <div className="grid grid-cols-12 items-center gap-2 py-1.5 px-2.5">
+                      <div className="col-span-4 flex items-center gap-2 min-w-0">
+                        {isApproachingPulse && (
+                          <span
+                            aria-label="Giá đang tiếp cận vùng thanh lý mật độ cao"
+                            className="w-2 h-2 rounded-full bg-emerald-400 animate-ping shrink-0"
+                          />
+                        )}
+                        <span
+                          data-testid={`liq-row-price-${c.id}`}
+                          className="text-emerald-300 font-semibold whitespace-nowrap"
+                        >
+                          {isHovered
+                            ? precise.midFormatted
+                            : `$${c.midPrice.toLocaleString('en-US', { maximumFractionDigits: 0 })}`}
+                        </span>
+                        <span className="text-[11px] text-slate-400 truncate">
+                          {c.leverageTier} · {c.timeframeAnchor}
+                        </span>
                       </div>
-                      <span className="text-[11px] text-emerald-300 w-8 text-right">
-                        {c.intensity}%
-                      </span>
+                      <div className="col-span-5 flex items-center gap-2">
+                        <div className="flex-1 h-2 bg-slate-800/80 rounded-sm overflow-hidden">
+                          <div
+                            className={`h-full bg-gradient-to-r from-cyan-500/80 to-emerald-500 ${
+                              isApproachingPulse ? 'animate-pulse' : ''
+                            }`}
+                            style={{ width: `${c.intensity}%` }}
+                          />
+                        </div>
+                        <span className="text-[11px] text-emerald-300 w-8 text-right">
+                          {c.intensity}%
+                        </span>
+                      </div>
+                      <div className="col-span-3 text-right flex items-center justify-end gap-1.5">
+                        {c.isMagnet && (
+                          <span className="text-[10px] font-bold text-amber-300">MAGNET</span>
+                        )}
+                        <span className="text-[11px] text-slate-300">
+                          ~${c.estimatedPoolUsdM}M
+                        </span>
+                        <span className="text-[11px] text-emerald-400">{c.distancePct}%</span>
+                      </div>
                     </div>
-                    <div className="col-span-3 text-right flex items-center justify-end gap-1.5">
-                      {c.isMagnet && (
-                        <span className="text-[10px] font-bold text-amber-300">MAGNET</span>
-                      )}
-                      <span className="text-[11px] text-slate-300">
-                        ~${c.estimatedPoolUsdM}M
-                      </span>
-                      <span className="text-[11px] text-emerald-400">{c.distancePct}%</span>
-                    </div>
+                    {isHovered && (
+                      <div
+                        data-testid="liq-hover-precision-card"
+                        className="mx-2.5 mb-2 px-2.5 py-1.5 rounded bg-[#070B12] border border-emerald-400/35 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px]"
+                      >
+                        <span className="text-emerald-200 font-semibold">
+                          {isHighDensity ? 'HIGH-DENSITY · ' : ''}Dải: {precise.lowFormatted} – {precise.highFormatted}
+                        </span>
+                        <span className="text-slate-300">
+                          Lõi: <strong className="text-emerald-300">{precise.midFormatted}</strong> ({precise.deltaUsdFormatted})
+                        </span>
+                        <span className="text-amber-300">
+                          Limit Buy/Reclaim: <strong>{precise.frontRunFormatted}</strong> · Thoát SL: <strong>{precise.clearanceStopFormatted}</strong>
+                        </span>
+                      </div>
+                    )}
                   </div>
                 );
               })}

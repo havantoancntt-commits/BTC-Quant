@@ -1,4 +1,4 @@
-import { Clock, Cpu, Lock, OctagonAlert, RefreshCw, RotateCcw } from 'lucide-react';
+import { Clock, Cpu, Gauge, Lock, OctagonAlert, RefreshCw, RotateCcw } from 'lucide-react';
 import { getTimeframeMeta, TIMEFRAME_META } from '../engine/indicators';
 import {
   DEFAULT_STRATEGY_CONFIG,
@@ -6,22 +6,39 @@ import {
   resolveEffectiveAutoStrategy,
   STRATEGY_PRESETS,
 } from '../engine/multiAgentEngine';
+import {
+  clampRiskPerTradePct,
+  computeRiskAppetiteProfile,
+  RISK_APPETITE_MAX_PCT,
+  RISK_APPETITE_MIN_PCT,
+  RISK_APPETITE_PRESET_STOPS,
+  RISK_APPETITE_STEP_PCT,
+} from '../engine/riskAppetite';
 import type {
   AutoEntryMode,
   AutoTradeProfile,
+  Candle,
+  ClosedTrade,
   ExchangeConnectorStatus,
   ExchangeId,
   ExchangeVerificationResult,
   ExecutionMode,
+  ExecutionOrderRecord,
   HealthDependencyEntry,
   MarketVenue,
   PaperReconciliationReport,
+  PipelineCycle,
   RiskAccountState,
   SetupGrade,
   StrategyConfig,
   TimeframeKey,
 } from '../engine/types';
+import { CorrelationMatrixPanel } from './CorrelationMatrixPanel';
 import { ExchangeConnectivityHub } from './ExchangeConnectivityHub';
+import { PnlDistributionHeatmapPanel } from './PnlDistributionHeatmapPanel';
+import { RealTimeVolatilityIndexPanel } from './RealTimeVolatilityIndexPanel';
+import { SignalCorrelationHeatmapPanel } from './SignalCorrelationHeatmapPanel';
+import { SystemLatencyThroughputPanel } from './SystemLatencyThroughputPanel';
 
 export interface CredentialsStatus {
   testnetSpotConfigured: boolean;
@@ -59,6 +76,10 @@ interface StrategyConfigViewProps {
   reconciliation?: PaperReconciliationReport | null;
   schemaVersion?: number | null;
   systemLogs: SystemLogItem[];
+  cycleHistory?: PipelineCycle[];
+  orders?: ExecutionOrderRecord[];
+  candles?: Candle[];
+  liveTrades?: ClosedTrade[];
   onToggleEmergencyStop: () => void;
   onResetSession: () => void;
 }
@@ -83,6 +104,10 @@ export function StrategyConfigView({
   reconciliation,
   schemaVersion,
   systemLogs,
+  cycleHistory = [],
+  orders = [],
+  candles = [],
+  liveTrades = [],
   onToggleEmergencyStop,
   onResetSession,
 }: StrategyConfigViewProps) {
@@ -108,6 +133,12 @@ export function StrategyConfigView({
   const currentTf: TimeframeKey = config.tradingTimeframe ?? '15m';
   const tfMeta = getTimeframeMeta(currentTf);
   const effectiveAuto = resolveEffectiveAutoStrategy(config);
+  const riskAppetite = computeRiskAppetiteProfile({
+    riskPerTradePct: config.riskPerTradePct,
+    equity: accountState.equity > 0 ? accountState.equity : config.initialCapital,
+    maxDailyLossPct: config.maxDailyLossPct,
+    maxDrawdownPct: config.maxDrawdownPct,
+  });
 
   const TIMEFRAME_GROUPS: Array<{
     groupLabel: string;
@@ -636,11 +667,165 @@ export function StrategyConfigView({
 
       {/* Capital & Institutional Risk Controls */}
       <div className="bg-[#0C121E] border border-white/10 rounded-xl p-6 space-y-6">
-        <h2 className="font-display text-base font-semibold text-slate-100 border-b border-white/8 pb-3">
-          Quản trị Vốn &amp; Circuit Breakers Risk Guardian
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-3">
+          <h2 className="font-display text-base font-semibold text-slate-100">
+            Quản trị Vốn &amp; Circuit Breakers Risk Guardian
+          </h2>
+          <span className="text-xs font-mono tabular-nums text-slate-400">
+            Sizing: {config.sizingMethod} · Trần Đòn bẩy: {effectiveMaxLev}x
+          </span>
+        </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+        {/* Dynamic Risk Appetite Slider Controlling riskPerTradePct System-Wide */}
+        <div
+          data-testid="risk-appetite-panel"
+          className="p-4 sm:p-5 rounded-lg bg-[#070B12] border border-white/10 space-y-4"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <label
+                htmlFor="cfg-risk-pct"
+                className="flex items-center gap-2 text-sm font-semibold text-slate-100"
+              >
+                <Gauge className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
+                <span>Risk Appetite · Khẩu vị Rủi ro Hệ thống</span>
+              </label>
+              <p className="text-xs text-slate-400">
+                {riskAppetite.tierDescription}
+              </p>
+            </div>
+
+            <div className="flex items-baseline gap-3 shrink-0 font-mono tabular-nums">
+              <span
+                data-testid="risk-appetite-tier"
+                className={`text-xs font-sans font-semibold ${
+                  riskAppetite.tier === 'CONSERVATIVE'
+                    ? 'text-sky-300'
+                    : riskAppetite.tier === 'BALANCED'
+                      ? 'text-emerald-300'
+                      : riskAppetite.tier === 'GROWTH'
+                        ? 'text-amber-300'
+                        : 'text-rose-300'
+                }`}
+              >
+                {riskAppetite.tierLabel}
+              </span>
+              <span
+                data-testid="risk-appetite-value"
+                className="text-lg font-bold text-amber-400"
+              >
+                {riskAppetite.riskPerTradePct.toFixed(2)}%
+              </span>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="relative flex items-center">
+              <input
+                id="cfg-risk-pct"
+                data-testid="risk-appetite-slider"
+                aria-label="Risk Appetite"
+                type="range"
+                min={RISK_APPETITE_MIN_PCT}
+                max={RISK_APPETITE_MAX_PCT}
+                step={RISK_APPETITE_STEP_PCT}
+                value={riskAppetite.riskPerTradePct}
+                onChange={(e) =>
+                  updateField('riskPerTradePct', clampRiskPerTradePct(Number(e.target.value)))
+                }
+                className={`w-full cursor-pointer ${
+                  riskAppetite.tier === 'CONSERVATIVE'
+                    ? 'accent-sky-400'
+                    : riskAppetite.tier === 'BALANCED'
+                      ? 'accent-emerald-400'
+                      : riskAppetite.tier === 'GROWTH'
+                        ? 'accent-amber-400'
+                        : 'accent-rose-500'
+                }`}
+              />
+            </div>
+
+            <div className="h-1.5 w-full rounded-full bg-slate-800/90 overflow-hidden">
+              <div
+                className={`h-full transition-all duration-150 ${
+                  riskAppetite.tier === 'CONSERVATIVE'
+                    ? 'bg-sky-400'
+                    : riskAppetite.tier === 'BALANCED'
+                      ? 'bg-emerald-400'
+                      : riskAppetite.tier === 'GROWTH'
+                        ? 'bg-amber-400'
+                        : 'bg-rose-500'
+                }`}
+                style={{ width: `${riskAppetite.intensityPct}%` }}
+              />
+            </div>
+
+            <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500">
+              <span>0.25% (Tối thiểu)</span>
+              <span>Cường độ: {riskAppetite.intensityPct}/100</span>
+              <span>3.00% (Trần Quỹ)</span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {RISK_APPETITE_PRESET_STOPS.map((stop) => {
+              const isSelected =
+                Math.abs(riskAppetite.riskPerTradePct - stop.riskPerTradePct) < 0.01;
+              return (
+                <button
+                  key={stop.id}
+                  type="button"
+                  data-testid={`risk-appetite-stop-${stop.id.toLowerCase()}`}
+                  aria-pressed={isSelected}
+                  onClick={() => updateField('riskPerTradePct', stop.riskPerTradePct)}
+                  className={`px-3 py-1.5 rounded-md border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    isSelected
+                      ? 'bg-amber-500 text-slate-950 border-amber-400 font-semibold'
+                      : 'bg-[#0C121E] text-slate-300 border-white/10 hover:border-white/25 hover:text-white'
+                  }`}
+                >
+                  {stop.label} ({stop.riskPerTradePct}%)
+                </button>
+              );
+            })}
+          </div>
+
+          <div
+            data-testid="risk-appetite-impact"
+            className="pt-3 border-t border-white/8 grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs font-mono tabular-nums"
+          >
+            <div>
+              <span className="font-sans text-[11px] text-slate-400 block">Rủi ro Chuẩn / Lệnh</span>
+              <span className="text-slate-100 font-semibold">
+                ${riskAppetite.riskUsdPerTrade.toLocaleString('en-US', { maximumFractionDigits: 0 })}
+              </span>
+            </div>
+            <div>
+              <span className="font-sans text-[11px] text-slate-400 block">Hệ số Quy mô Cỡ lệnh</span>
+              <span className="text-amber-300 font-semibold">
+                {riskAppetite.scaleMultiplier.toFixed(2)}x (vs 1.25%)
+              </span>
+            </div>
+            <div>
+              <span className="font-sans text-[11px] text-slate-400 block">
+                Ngân sách Cắt mạch Ngày
+              </span>
+              <span className="text-sky-300 font-semibold">
+                ~{riskAppetite.dailyStopBudgetTrades} lệnh -1R
+              </span>
+            </div>
+            <div>
+              <span className="font-sans text-[11px] text-slate-400 block">
+                Đệm MaxDD (-{config.maxDrawdownPct}%)
+              </span>
+              <span className="text-emerald-300 font-semibold">
+                ~{riskAppetite.maxDdStopBudgetTrades} lệnh -1R
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
           <div>
             <label
               htmlFor="cfg-capital"
@@ -662,28 +847,6 @@ export function StrategyConfigView({
                 updateField('initialCapital', Math.max(1000, Number(e.target.value) || 10000))
               }
               className="w-full bg-[#070B12] border border-white/12 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-slate-100 focus:outline-none focus:border-amber-400"
-            />
-          </div>
-
-          <div>
-            <label
-              htmlFor="cfg-risk-pct"
-              className="flex items-center justify-between text-xs font-medium text-slate-300 mb-2"
-            >
-              <span>Rủi ro Tối đa / Lệnh</span>
-              <span className="font-mono tabular-nums text-amber-400">
-                {config.riskPerTradePct}%
-              </span>
-            </label>
-            <input
-              id="cfg-risk-pct"
-              type="range"
-              min={0.5}
-              max={3.0}
-              step={0.25}
-              value={config.riskPerTradePct}
-              onChange={(e) => updateField('riskPerTradePct', Number(e.target.value))}
-              className="w-full accent-amber-500 cursor-pointer"
             />
           </div>
 
@@ -912,6 +1075,25 @@ export function StrategyConfigView({
         </div>
       </div>
 
+      {/* Real-time 1H Volatility Index & Agent SL/TP Adaptive Chart */}
+      <RealTimeVolatilityIndexPanel
+        venue={config.marketVenue}
+        timeframe={currentTf}
+        candles={candles}
+        slAtrMult={effectiveAuto.slAtrMult}
+        effectiveMinRr={effectiveAuto.effectiveMinRr}
+        autoAdjustEnabled={config.autoAdjustSlTpByVolatility !== false}
+        onToggleAutoAdjust={(next) => updateField('autoAdjustSlTpByVolatility', next)}
+      />
+
+      {/* PnL Distribution Heatmap across Market Volatility Levels x Timeframes */}
+      <PnlDistributionHeatmapPanel
+        config={config}
+        candles={candles}
+        liveTrades={liveTrades}
+        onSelectTimeframe={(tf) => updateField('tradingTimeframe', tf)}
+      />
+
       {/* Agent Weight Matrix */}
       <div className="bg-[#0C121E] border border-white/10 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-3">
@@ -1059,6 +1241,24 @@ export function StrategyConfigView({
           </div>
         </div>
       </div>
+
+      {/* Cross-Pair Market Correlation Matrix */}
+      <CorrelationMatrixPanel
+        activeTimeframe={currentTf}
+        candles={candles}
+      />
+
+      {/* Technical Indicator Signal Correlation Heatmap (Multi-Collinearity / VIF) */}
+      <SignalCorrelationHeatmapPanel
+        candles={candles}
+        activeTimeframe={currentTf}
+      />
+
+      {/* System Latency & Multi-Agent Throughput Telemetry */}
+      <SystemLatencyThroughputPanel
+        cycleHistory={cycleHistory}
+        orders={orders}
+      />
 
       {/* Dependency Health Matrix (/api/health) */}
       {healthDependencies && (

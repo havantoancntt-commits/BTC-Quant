@@ -1,4 +1,8 @@
 import { getTimeframeMeta, type TimeframeMetadata } from './indicators';
+import {
+  computeRviScoreFromIndicators,
+  resolveVolatilitySlTpAdjustment,
+} from './volatilityIndex';
 import type {
   AgentDebateSummary,
   AgentSignal,
@@ -354,6 +358,7 @@ export function evaluateInstitutionalRisk(params: {
   isAutoExecution?: boolean;
   entryPriceOverride?: number;
   orderType?: 'MARKET' | 'LIMIT';
+  volatilityRviScore?: number;
 }): { signal: AgentSignal; risk: RiskEvaluation } {
   const startMs = Date.now();
   const {
@@ -382,6 +387,7 @@ export function evaluateInstitutionalRisk(params: {
     isAutoExecution = false,
     entryPriceOverride,
     orderType = 'MARKET',
+    volatilityRviScore,
   } = params;
   const effectiveAuto = resolveEffectiveAutoStrategy(config);
 
@@ -535,7 +541,19 @@ export function evaluateInstitutionalRisk(params: {
   }
 
   const atr = Math.max(Number.isFinite(ind.atr14) ? ind.atr14 : 0, safePrice * 0.0025);
-  const baseStopDist = atr * effectiveAuto.slAtrMult;
+  const resolvedRviScore =
+    volatilityRviScore !== undefined && Number.isFinite(volatilityRviScore)
+      ? volatilityRviScore
+      : computeRviScoreFromIndicators(ind);
+  const volAdjustment = resolveVolatilitySlTpAdjustment({
+    rviScore: resolvedRviScore,
+    slAtrMult: effectiveAuto.slAtrMult,
+    effectiveMinRr: effectiveAuto.effectiveMinRr,
+    currentAtr14: atr,
+    currentPrice: safePrice,
+    enabled: config.autoAdjustSlTpByVolatility !== false,
+  });
+  const baseStopDist = atr * volAdjustment.effectiveSlAtrMult;
   let stopDist = baseStopDist;
 
   // Structure-aware Stop-Loss placement: avoid resting SL trivially right above Support / below Resistance
@@ -568,8 +586,8 @@ export function evaluateInstitutionalRisk(params: {
     }
   }
 
-  const tp1Dist = stopDist * 1.45;
-  const tp2Dist = stopDist * Math.max(effectiveAuto.effectiveMinRr, 2.55);
+  const tp1Dist = stopDist * 1.45 * volAdjustment.tpMultiplier;
+  const tp2Dist = stopDist * Math.max(effectiveAuto.effectiveMinRr, 2.55 * volAdjustment.tpMultiplier);
 
   if (stopDist <= 0 || !Number.isFinite(stopDist)) {
     addVeto('INVALID_STOP_LOSS', 'VETO: Khoảng cách Stop Loss không hợp lệ (<= 0).');

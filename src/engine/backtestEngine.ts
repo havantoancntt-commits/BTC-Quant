@@ -254,11 +254,12 @@ function runCoreSimulationLoop(
     const isPassiveLimitFill = Boolean(activePosition?.id.startsWith('AUTO-LMT-'));
     if (!hadPositionBefore && activePosition && (clampedPartial < 1 || (safeLatency > 0 && !isPassiveLimitFill))) {
       const delayedBarIdx = Math.min(candles.length - 1, i + safeLatency);
+      const delayedOpen = candles[delayedBarIdx].open;
       const fillPrice =
         safeLatency > 0 && !isPassiveLimitFill
           ? Number(
               (
-                candles[delayedBarIdx].open *
+                delayedOpen *
                 (activePosition.side === 'LONG' ? 1 + slippageRate : 1 - slippageRate)
               ).toFixed(2),
             )
@@ -273,27 +274,58 @@ function runCoreSimulationLoop(
           ).toFixed(2),
         );
         equity = Number((equity + feeDelta).toFixed(2));
-        const effLev = config.marketVenue === 'BINANCE_SPOT' ? 1 : Math.max(1, config.maxLeverage);
+        const effLev =
+          config.marketVenue === 'BINANCE_SPOT'
+            ? 1
+            : Math.max(1, activePosition.leverageUsed || config.maxLeverage);
         const priceShift = fillPrice - activePosition.entryPrice;
         const newNotional = Number((fillPrice * fillQty).toFixed(2));
+        const recomputedLiq =
+          config.marketVenue === 'BINANCE_FUTURES' && effLev > 1
+            ? Number(
+                Math.max(
+                  0.01,
+                  activePosition.side === 'LONG'
+                    ? fillPrice * (1 - 1 / effLev + 0.005)
+                    : fillPrice * (1 + 1 / effLev - 0.005),
+                ).toFixed(2),
+              )
+            : null;
+        const scaledSlippage =
+          safeLatency > 0 && !isPassiveLimitFill
+            ? Number((Math.abs(fillPrice - delayedOpen) * fillQty).toFixed(2))
+            : Number((activePosition.slippagePaidUsd * (fillQty / activePosition.sizeBtc)).toFixed(2));
+        const markPx = safeLatency > 0 && !isPassiveLimitFill ? fillPrice : barPrice;
+        const nextUnrealized = Number(
+          (
+            (activePosition.side === 'LONG' ? markPx - fillPrice : fillPrice - markPx) *
+            fillQty
+          ).toFixed(2),
+        );
+        const newEntryFee = Number((fillPrice * fillQty * effectiveFeeRate).toFixed(2));
         activePosition = {
           ...activePosition,
           entryPrice: fillPrice,
-          currentPrice: fillPrice,
-          stopLoss: Number((activePosition.stopLoss + priceShift).toFixed(2)),
-          initialStopLoss: Number((activePosition.initialStopLoss + priceShift).toFixed(2)),
-          takeProfit1: Number((activePosition.takeProfit1 + priceShift).toFixed(2)),
-          takeProfit2: Number((activePosition.takeProfit2 + priceShift).toFixed(2)),
-          liquidationPrice:
-            activePosition.liquidationPrice !== null
-              ? Number((activePosition.liquidationPrice + priceShift).toFixed(2))
-              : null,
+          currentPrice: markPx,
+          openedCandleTime:
+            safeLatency > 0 && !isPassiveLimitFill
+              ? candles[delayedBarIdx].time
+              : activePosition.openedCandleTime,
+          stopLoss: Number(Math.max(0.01, activePosition.stopLoss + priceShift).toFixed(2)),
+          initialStopLoss: Number(Math.max(0.01, activePosition.initialStopLoss + priceShift).toFixed(2)),
+          takeProfit1: Number(Math.max(0.01, activePosition.takeProfit1 + priceShift).toFixed(2)),
+          takeProfit2: Number(Math.max(0.01, activePosition.takeProfit2 + priceShift).toFixed(2)),
+          liquidationPrice: recomputedLiq,
+          leverageUsed: effLev,
           sizeBtc: fillQty,
           remainingBtc: fillQty,
           notionalUsd: newNotional,
           marginUsedUsd: Number((newNotional / effLev).toFixed(2)),
-          feesPaidUsd: Number((fillPrice * fillQty * effectiveFeeRate).toFixed(2)),
-          realizedPartialPnl: -Number((fillPrice * fillQty * effectiveFeeRate).toFixed(2)),
+          feesPaidUsd: newEntryFee,
+          slippagePaidUsd: scaledSlippage,
+          realizedPartialPnl: -newEntryFee,
+          realizedPartialGrossPnl: 0,
+          unrealizedPnl: nextUnrealized,
         };
       }
     }

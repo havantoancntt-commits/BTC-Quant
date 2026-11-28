@@ -60,9 +60,11 @@ import { TopBar, type WorkspaceTab } from './components/TopBar';
 import { WarRoom3DCanvas } from './components/WarRoom3DCanvas';
 import { BottomDock } from './components/BottomDock';
 import { PipelineDrawer } from './components/PipelineDrawer';
+import { LiquidationLiquidityDepthPanel } from './components/LiquidationLiquidityDepthPanel';
 import { PipelineDeepDiveView } from './components/PipelineDeepDiveView';
 import { BacktestJournalView } from './components/BacktestJournalView';
 import { TradingModeModal } from './components/TradingModeModal';
+import { TrendStrengthMeter } from './components/TrendStrengthMeter';
 import { AlertTriangle, X } from 'lucide-react';
 import {
   StrategyConfigView,
@@ -443,6 +445,7 @@ export default function App() {
         }
         if (data?.reconciliation) {
           setReconciliation(data.reconciliation);
+          stateRef.current.reconciliation = data.reconciliation;
         }
         return {
           order: data?.order ?? null,
@@ -476,6 +479,7 @@ export default function App() {
         }
         if (data?.reconciliation) {
           setReconciliation(data.reconciliation);
+          stateRef.current.reconciliation = data.reconciliation;
         }
         if (!res.ok || data?.ok === false) {
           setManualRejectionReason(data?.error ?? 'Không thể hủy lệnh chờ trên sàn/server.');
@@ -734,10 +738,11 @@ export default function App() {
           assignedLeverage:
             result.nextPosition.leverageUsed ?? result.cycle.risk.assignedLeverage,
           orderRole: 'ENTRY',
-        });
-        syncServerState({
-          accountState: syncedAccount,
-          activePosition: result.nextPosition,
+        }).finally(() => {
+          syncServerState({
+            accountState: syncedAccount,
+            activePosition: result.nextPosition,
+          });
         });
       }
 
@@ -762,12 +767,18 @@ export default function App() {
             referencePrice: result.nextPosition.takeProfit1,
             reduceOnly: true,
             orderRole: 'TP1_PARTIAL',
+          }).finally(() => {
+            syncServerState({
+              accountState: syncedAccount,
+              activePosition: result.nextPosition,
+            });
+          });
+        } else {
+          syncServerState({
+            accountState: syncedAccount,
+            activePosition: result.nextPosition,
           });
         }
-        syncServerState({
-          accountState: syncedAccount,
-          activePosition: result.nextPosition,
-        });
       } else if (
         s.activePosition &&
         result.nextPosition &&
@@ -781,6 +792,8 @@ export default function App() {
       }
 
       if (result.closedTrade) {
+        setLiveTrades((prev) => [result.closedTrade!, ...prev]);
+        setEquityHistory((prev) => [...prev, result.equityAfter]);
         if (closedSubmittedPosIdRef.current !== result.closedTrade.id) {
           closedSubmittedPosIdRef.current = result.closedTrade.id;
           const exitQty = s.activePosition
@@ -796,16 +809,27 @@ export default function App() {
               referencePrice: result.closedTrade.exitPrice,
               reduceOnly: true,
               orderRole: 'FINAL_EXIT',
+            }).finally(() => {
+              syncServerState({
+                accountState: syncedAccount,
+                activePosition: result.nextPosition,
+                newTrade: result.closedTrade,
+              });
+            });
+          } else {
+            syncServerState({
+              accountState: syncedAccount,
+              activePosition: result.nextPosition,
+              newTrade: result.closedTrade,
             });
           }
+        } else {
+          syncServerState({
+            accountState: syncedAccount,
+            activePosition: result.nextPosition,
+            newTrade: result.closedTrade,
+          });
         }
-        setLiveTrades((prev) => [result.closedTrade!, ...prev]);
-        setEquityHistory((prev) => [...prev, result.equityAfter]);
-        syncServerState({
-          accountState: syncedAccount,
-          activePosition: result.nextPosition,
-          newTrade: result.closedTrade,
-        });
       }
     },
     [submitExecutionOrder, syncServerState],
@@ -1052,6 +1076,7 @@ export default function App() {
               const nextAcc: RiskAccountState = {
                 ...s.accountState,
                 equity: nextEq,
+                peakEquity: Math.max(s.accountState.peakEquity, nextEq),
                 lastOrderAt: mo.updatedAt,
               };
               stateRef.current.activePosition = promoted;
@@ -1070,6 +1095,7 @@ export default function App() {
       }
       if (tick.reconciliation) {
         setReconciliation(tick.reconciliation);
+        stateRef.current.reconciliation = tick.reconciliation;
       }
       if (tick.health?.timeframe && tick.health.timeframe !== selectedTimeframe) return;
       const tickEx = tick.exchangeId ?? tick.health?.exchangeId;
@@ -1439,24 +1465,22 @@ export default function App() {
         typeof nextOrUpdater === 'function' ? nextOrUpdater(prevCfg) : nextOrUpdater;
       stateRef.current.config = nextCfg;
       setConfig(nextCfg);
-      if (liveTrades.length === 0 && !activePosition) {
-        const capChanged = prevCfg.initialCapital !== nextCfg.initialCapital;
+      const capChanged = prevCfg.initialCapital !== nextCfg.initialCapital;
+      if (capChanged && stateRef.current.liveTrades.length === 0 && !stateRef.current.activePosition) {
         setEquity(nextCfg.initialCapital);
         stateRef.current.equity = nextCfg.initialCapital;
         setEquityHistory([nextCfg.initialCapital]);
-        setAccountState((prev) => {
-          const updatedAcc: RiskAccountState = {
-            ...prev,
-            equity: nextCfg.initialCapital,
-            peakEquity: capChanged
-              ? nextCfg.initialCapital
-              : Math.max(prev.peakEquity, nextCfg.initialCapital),
-            dailyStartEquity: nextCfg.initialCapital,
-            weeklyStartEquity: nextCfg.initialCapital,
-          };
-          stateRef.current.accountState = updatedAcc;
-          return updatedAcc;
-        });
+        const updatedAcc: RiskAccountState = {
+          ...stateRef.current.accountState,
+          equity: nextCfg.initialCapital,
+          peakEquity: nextCfg.initialCapital,
+          dailyStartEquity: nextCfg.initialCapital,
+          weeklyStartEquity: nextCfg.initialCapital,
+          dailyPnlUsd: 0,
+          weeklyPnlUsd: 0,
+        };
+        stateRef.current.accountState = updatedAcc;
+        setAccountState(updatedAcc);
       }
       const sizingChanged =
         prevCfg.sizingMethod !== nextCfg.sizingMethod ||
@@ -1465,6 +1489,10 @@ export default function App() {
         prevCfg.dynamicLeverageEnabled !== nextCfg.dynamicLeverageEnabled ||
         prevCfg.marketVenue !== nextCfg.marketVenue ||
         prevCfg.minConsensusScore !== nextCfg.minConsensusScore ||
+        prevCfg.minRewardRisk !== nextCfg.minRewardRisk ||
+        prevCfg.autoTradeProfile !== nextCfg.autoTradeProfile ||
+        prevCfg.autoAdjustSlTpByVolatility !== nextCfg.autoAdjustSlTpByVolatility ||
+        prevCfg.vetoChoppyMarket !== nextCfg.vetoChoppyMarket ||
         prevCfg.agentWeights !== nextCfg.agentWeights;
       if (sizingChanged && stateRef.current.candles.length >= 25) {
         window.setTimeout(() => {
@@ -1478,14 +1506,22 @@ export default function App() {
       })
         .then((r) => (r.ok ? r.json() : null))
         .then((res) => {
-          if (res?.config && reqSeq === configReqSeqRef.current) {
-            stateRef.current.config = res.config;
-            setConfig(res.config);
+          if (reqSeq === configReqSeqRef.current) {
+            if (res?.config) {
+              stateRef.current.config = res.config;
+              setConfig(res.config);
+            }
+            if (res?.accountState) {
+              stateRef.current.accountState = res.accountState;
+              stateRef.current.equity = res.accountState.equity;
+              setAccountState(res.accountState);
+              setEquity(res.accountState.equity);
+            }
           }
         })
         .catch(() => {});
     },
-    [liveTrades.length, activePosition, operatorFetch],
+    [operatorFetch],
   );
 
   const handleChangeTimeframe = useCallback(
@@ -1831,7 +1867,12 @@ export default function App() {
             realizedPartialPnl: -orderRecord.feeUsd,
           };
           const nextEq = Number((s.equity - orderRecord.feeUsd).toFixed(2));
-          const nextAcc: RiskAccountState = { ...s.accountState, equity: nextEq, lastOrderAt: promoted.openedAt };
+          const nextAcc: RiskAccountState = {
+            ...s.accountState,
+            equity: nextEq,
+            peakEquity: Math.max(s.accountState.peakEquity, nextEq),
+            lastOrderAt: promoted.openedAt,
+          };
           setEquity(nextEq);
           stateRef.current.equity = nextEq;
           setAccountState(nextAcc);
@@ -1889,10 +1930,11 @@ export default function App() {
         takeProfitPrice: newPos.takeProfit1,
         assignedLeverage: newPos.leverageUsed ?? result.riskEvaluation.assignedLeverage,
         orderRole: 'ENTRY',
-      });
-      syncServerState({
-        accountState: nextAcc,
-        activePosition: newPos,
+      }).finally(() => {
+        syncServerState({
+          accountState: nextAcc,
+          activePosition: newPos,
+        });
       });
 
       setCurrentCycle((prev) => {
@@ -1944,13 +1986,15 @@ export default function App() {
         peakEquity: Math.max(s.accountState.peakEquity, res.equityAfter),
       };
 
+      let dispatchedOrderPromise: Promise<unknown> | null = null;
+
       if (closeRatio === 0.5 && res.nextPosition?.tp1Hit) {
         const closedPartialQty = Number(
           Math.max(0, prevPos.remainingBtc - res.nextPosition.remainingBtc).toFixed(4),
         );
         if (closedPartialQty > 0 && tp1SubmittedPosIdRef.current !== prevPos.id) {
           tp1SubmittedPosIdRef.current = prevPos.id;
-          void submitExecutionOrder({
+          dispatchedOrderPromise = submitExecutionOrder({
             clientOrderId: `${prevPos.id}-TP1`,
             side: prevPos.side === 'LONG' ? 'SELL' : 'BUY',
             positionSide: prevPos.side,
@@ -1979,7 +2023,7 @@ export default function App() {
         setEquityHistory((prev) => [...prev, res.equityAfter]);
         if (closedSubmittedPosIdRef.current !== res.closedTrade.id && prevPos.remainingBtc > 0) {
           closedSubmittedPosIdRef.current = res.closedTrade.id;
-          void submitExecutionOrder({
+          dispatchedOrderPromise = submitExecutionOrder({
             clientOrderId: `${res.closedTrade.id}-EXIT`,
             side: res.closedTrade.side === 'LONG' ? 'SELL' : 'BUY',
             positionSide: res.closedTrade.side,
@@ -1992,11 +2036,16 @@ export default function App() {
         }
       }
 
-      syncServerState({
+      const syncPayload = {
         accountState: nextAcc,
         activePosition: res.nextPosition,
         newTrade: res.closedTrade ?? undefined,
-      });
+      };
+      if (dispatchedOrderPromise) {
+        void dispatchedOrderPromise.finally(() => syncServerState(syncPayload));
+      } else {
+        syncServerState(syncPayload);
+      }
     },
     [submitExecutionOrder, syncServerState],
   );
@@ -2222,7 +2271,8 @@ export default function App() {
               {/* Responsive Top Bar Overlay: Telemetry HUD + Council Drawer Toggle (hidden cleanly in Cinema Mode) */}
               {!dockCollapsed && (
               <div className="fixed top-[6.35rem] md:top-16 inset-x-2.5 sm:inset-x-3 md:inset-x-4 z-30 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-1.5 sm:gap-2 pointer-events-none">
-              <div className="bg-[#0C121E]/95 border border-white/12 rounded-xl px-2.5 md:px-3.5 py-1.5 md:py-2 max-w-full sm:max-w-[calc(100%-16rem)] shadow-xl pointer-events-auto self-start">
+              <div className="flex flex-col items-start gap-2 max-w-full sm:max-w-[calc(100%-16rem)] min-w-0 pointer-events-none">
+              <div className="bg-[#0C121E]/95 border border-white/12 rounded-xl px-2.5 md:px-3.5 py-1.5 md:py-2 max-w-full shadow-xl pointer-events-auto self-start">
                 <div className="flex flex-wrap items-center gap-1.5 mb-1 text-[10px] font-mono">
                   <span
                     data-testid="data-integrity-badge"
@@ -2384,6 +2434,10 @@ export default function App() {
 
                   <div className="h-7 w-px bg-white/10 hidden sm:block" aria-hidden="true" />
 
+                  <TrendStrengthMeter indicators={indicators} />
+
+                  <div className="h-7 w-px bg-white/10 hidden sm:block" aria-hidden="true" />
+
                   <div>
                     <span className="text-[11px] text-slate-400 block">Vốn Phiên ({config.executionMode})</span>
                     <div className="flex items-baseline gap-2">
@@ -2424,6 +2478,13 @@ export default function App() {
                     </span>
                   </div>
                 </div>
+              </div>
+              <LiquidationLiquidityDepthPanel
+                heatmap={liquidationHeatmap}
+                cycle={currentCycle}
+                onFocusLiquidityHunter={() => handleSelectAgent('liquidity_hunter')}
+                onEnableOrderflowLayer={() => setHologramLayer('ORDERFLOW')}
+              />
               </div>
 
               <PipelineDrawer
@@ -2503,6 +2564,7 @@ export default function App() {
           {activeTab === 'pipeline_az' && (
             <PipelineDeepDiveView
               cycle={currentCycle}
+              activeStage={activeStage}
               indicators={indicators}
               candles={candles}
               htfContext={htfContext}
@@ -2560,6 +2622,10 @@ export default function App() {
               reconciliation={reconciliation}
               schemaVersion={schemaVersion}
               systemLogs={systemLogs}
+              cycleHistory={cycleHistory}
+              orders={orders}
+              candles={candles}
+              liveTrades={liveTrades}
               onToggleEmergencyStop={handleToggleEmergencyStop}
               onResetSession={handleResetSession}
             />

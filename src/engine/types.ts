@@ -323,6 +323,7 @@ export interface PendingAutoOrder {
   regime: MarketRegime;
   createdAt: number;
   createdCandleTime: number;
+  lastEvaluatedCandleTime?: number;
   expiresAfterBars: number;
   barsRemaining: number;
   pullbackDiscountBps: number;
@@ -464,6 +465,7 @@ export interface Position {
   notionalUsd: number;
   tp1Hit: boolean;
   realizedPartialPnl: number;
+  realizedPartialGrossPnl?: number;
   feesPaidUsd: number;
   fundingPaidUsd: number;
   slippagePaidUsd: number;
@@ -528,6 +530,7 @@ export interface StrategyConfig {
   autoEntryMode?: AutoEntryMode;
   autoMinSetupGrade?: SetupGrade;
   enableTrailingStopAfterTp1: boolean;
+  autoAdjustSlTpByVolatility?: boolean;
   autoCooldownMinutes: number;
   maxDailyAutoTrades: number;
   useBreakEvenAfterTp1: boolean;

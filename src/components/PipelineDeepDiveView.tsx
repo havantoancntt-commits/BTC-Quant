@@ -1,5 +1,7 @@
+import { useState } from 'react';
 import { ArrowRight, CheckCircle2, ShieldAlert } from 'lucide-react';
 import { getTimeframeMeta } from '../engine/indicators';
+import { PIPELINE_STAGE_FLOW_DEFS } from '../engine/pipelineStageFlow';
 import type {
   AgentId,
   Candle,
@@ -9,6 +11,7 @@ import type {
   OrderbookLevel,
   PendingAutoOrder,
   PipelineCycle,
+  PipelineStage,
   Position,
   RiskEventRecord,
   StrategyConfig,
@@ -16,9 +19,13 @@ import type {
   TimeframeKey,
 } from '../engine/types';
 import { LiquidationHeatmapPanel } from './LiquidationHeatmapPanel';
+import { PipelineStageFlowDeck } from './PipelineStageFlowDeck';
+import { RegimeProbabilityMapPanel } from './RegimeProbabilityMapPanel';
+import { RiskHeatmapPanel } from './RiskHeatmapPanel';
 
 interface PipelineDeepDiveViewProps {
   cycle: PipelineCycle | null;
+  activeStage?: PipelineStage;
   indicators: TechnicalIndicators;
   candles?: Candle[];
   htfContext?: HtfContext;
@@ -108,6 +115,7 @@ const ARCHITECTURE_STEPS = [
 
 export function PipelineDeepDiveView({
   cycle,
+  activeStage,
   indicators,
   candles,
   htfContext,
@@ -123,6 +131,8 @@ export function PipelineDeepDiveView({
   config,
   onTriggerScan,
 }: PipelineDeepDiveViewProps) {
+  const liveStage: PipelineStage = activeStage ?? cycle?.stage ?? 'INGEST_MARKET';
+  const [viewedStage, setViewedStage] = useState<PipelineStage>(liveStage);
   const tfMeta = getTimeframeMeta(timeframe);
   const steps = ARCHITECTURE_STEPS.map((step) =>
     step.agentKey === 'macro_scout'
@@ -207,6 +217,15 @@ export function PipelineDeepDiveView({
           Chạy Chu kỳ Phân tích Mới
         </button>
       </div>
+
+      {/* Smooth 8-Stage Decision Flow Stepper & Spotlight Transition (INGEST -> EXECUTION) */}
+      <PipelineStageFlowDeck
+        liveStage={liveStage}
+        viewedStage={viewedStage}
+        cycle={cycle}
+        riskEvents={riskEvents}
+        onSelectStage={setViewedStage}
+      />
 
       {/* Real-Time A-Z Execution Lifecycle + Smart Sizing & Dynamic Leverage Matrix */}
       <div className="space-y-4">
@@ -653,6 +672,26 @@ export function PipelineDeepDiveView({
         </section>
       )}
 
+      {/* Regime Probability Map (Sideways / Volatile / Trending Transitions) */}
+      <RegimeProbabilityMapPanel
+        indicators={indicators}
+        currentCycle={cycle}
+        cycleHistory={cycleHistory}
+      />
+
+      {/* HTF Context Risk Heatmap (High-Density Liquidation Zones) */}
+      <RiskHeatmapPanel
+        heatmap={cycle?.liquidationMap ?? null}
+        candles={candles}
+        indicators={indicators}
+        timeframe={timeframe}
+        htfContext={htfContext}
+        futuresMetrics={futuresMetrics}
+        orderbookBids={orderbookBids}
+        orderbookAsks={orderbookAsks}
+        activePosition={activePosition}
+      />
+
       {/* Multi-Timeframe Liquidation Heatmap & Liquidity Magnet */}
       <LiquidationHeatmapPanel
         heatmap={cycle?.liquidationMap ?? null}
@@ -740,11 +779,15 @@ export function PipelineDeepDiveView({
         </section>
       )}
 
-      {/* 5-Stage Sequential Pipeline */}
-      <div className="divide-y divide-white/10 border border-white/10 rounded-xl bg-[#0C121E]">
+      {/* 8-Stage Sequential Pipeline with Synchronized Transition Highlights */}
+      <div className="divide-y divide-white/10 border border-white/10 rounded-xl bg-[#0C121E] overflow-hidden">
         {steps.map((step, idx) => {
           const sig = cycle?.signals[step.agentKey];
           const isVeto = sig?.direction === 'VETO';
+          const stageDef = PIPELINE_STAGE_FLOW_DEFS[idx];
+          const isStageSelected = stageDef?.stage === viewedStage;
+          const viewedIdx = PIPELINE_STAGE_FLOW_DEFS.findIndex((d) => d.stage === viewedStage);
+          const isUpcoming = viewedIdx >= 0 && idx > viewedIdx;
           const effWeights = cycle?.councilIntelligence?.effectiveWeightsPct;
           const specialistWeight =
             effWeights && step.agentKey in effWeights
@@ -762,11 +805,33 @@ export function PipelineDeepDiveView({
           return (
             <div
               key={step.agentKey}
-              className="p-5 grid grid-cols-1 lg:grid-cols-12 gap-4 items-start"
+              data-stage-row={stageDef?.stage}
+              data-stage-selected={isStageSelected ? 'true' : 'false'}
+              className={`p-5 grid grid-cols-1 lg:grid-cols-12 gap-4 items-start transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+                isStageSelected
+                  ? 'bg-amber-500/[0.06] ring-1 ring-inset ring-amber-400/45 opacity-100'
+                  : isUpcoming
+                    ? 'opacity-75 hover:opacity-100 hover:bg-white/[0.02]'
+                    : 'opacity-100 hover:bg-white/[0.02]'
+              }`}
             >
               <div className="lg:col-span-4">
                 <div className="flex items-center gap-2 text-xs font-mono">
-                  <span className="text-amber-400">{step.code}</span>
+                  {stageDef ? (
+                    <button
+                      type="button"
+                      onClick={() => setViewedStage(stageDef.stage)}
+                      className={`text-left font-semibold transition-colors cursor-pointer ${
+                        isStageSelected
+                          ? 'text-amber-300 underline decoration-amber-400/60 underline-offset-4'
+                          : 'text-amber-400 hover:text-amber-300'
+                      }`}
+                    >
+                      {step.code} ({stageDef.shortCode})
+                    </button>
+                  ) : (
+                    <span className="text-amber-400">{step.code}</span>
+                  )}
                   {specialistWeight !== null && (
                     <span className="text-slate-400 tabular-nums">· Trọng số {specialistWeight}%</span>
                   )}
@@ -810,7 +875,10 @@ export function PipelineDeepDiveView({
                   </span>
                 </div>
                 <div className="w-full lg:w-36 h-1 rounded-full bg-white/8 overflow-hidden">
-                  <div style={{ width: `${confPct}%` }} className={`h-full ${barClass}`} />
+                  <div
+                    style={{ transform: `scaleX(${confPct / 100})` }}
+                    className={`h-full w-full origin-left transition-transform duration-500 ease-[cubic-bezier(0.16,1,0.3,1)] ${barClass}`}
+                  />
                 </div>
                 {sig && (
                   <span className="text-[11px] font-mono text-slate-500 tabular-nums">
@@ -818,11 +886,15 @@ export function PipelineDeepDiveView({
                     {sig.riskFlags.length > 0 ? ` · ${sig.riskFlags[0]}` : ''}
                   </span>
                 )}
-                {idx < ARCHITECTURE_STEPS.length - 1 && (
-                  <span className="hidden lg:inline-flex items-center gap-1 text-[11px] text-slate-500">
-                    <span>Chuyển tiếp</span>
+                {idx < ARCHITECTURE_STEPS.length - 1 && stageDef && (
+                  <button
+                    type="button"
+                    onClick={() => setViewedStage(PIPELINE_STAGE_FLOW_DEFS[idx + 1].stage)}
+                    className="hidden lg:inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-amber-300 transition-colors cursor-pointer"
+                  >
+                    <span>Chuyển tiếp → {PIPELINE_STAGE_FLOW_DEFS[idx + 1].shortCode}</span>
                     <ArrowRight className="w-3 h-3" aria-hidden="true" />
-                  </span>
+                  </button>
                 )}
               </div>
             </div>

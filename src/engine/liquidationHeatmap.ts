@@ -19,6 +19,71 @@ function roundPrice(v: number): number {
   return Number(v.toFixed(2));
 }
 
+export function isLiquidationZoneApproachingHighDensity(params: {
+  density: number;
+  distancePct: number;
+  maxDistancePct?: number;
+  minDensity?: number;
+}): boolean {
+  const { density, distancePct, maxDistancePct = 2.25, minDensity = 68 } = params;
+  if (!Number.isFinite(density) || !Number.isFinite(distancePct)) return false;
+  return density >= minDensity && Math.abs(distancePct) <= maxDistancePct;
+}
+
+export interface PreciseZoneOrderLevels {
+  isHighDensity: boolean;
+  midFormatted: string;
+  lowFormatted: string;
+  highFormatted: string;
+  frontRunLimitPrice: number;
+  frontRunFormatted: string;
+  clearanceStopPrice: number;
+  clearanceStopFormatted: string;
+  deltaUsdFormatted: string;
+}
+
+function fmtUsd2(v: number): string {
+  return `$${v.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+export function formatPreciseZoneOrderLevels(params: {
+  side: 'SHORT_LIQ' | 'LONG_LIQ';
+  midPrice: number;
+  priceLow: number;
+  priceHigh: number;
+  spotPrice: number;
+  density: number;
+}): PreciseZoneOrderLevels {
+  const { side, midPrice, priceLow, priceHigh, spotPrice, density } = params;
+  const safeMid = Number.isFinite(midPrice) ? midPrice : 0;
+  const safeLow = Number.isFinite(priceLow) ? priceLow : safeMid;
+  const safeHigh = Number.isFinite(priceHigh) ? priceHigh : safeMid;
+  const safeSpot = Number.isFinite(spotPrice) && spotPrice > 0 ? spotPrice : safeMid;
+
+  const frontRunLimitPrice = side === 'SHORT_LIQ' ? safeLow : safeHigh;
+  const clearanceStopPrice = side === 'SHORT_LIQ' ? safeHigh : safeLow;
+  const deltaUsd = safeMid - safeSpot;
+  const deltaUsdFormatted = `${deltaUsd >= 0 ? '+' : '-'}$${Math.abs(deltaUsd).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+
+  return {
+    isHighDensity: Number.isFinite(density) && density >= 68,
+    midFormatted: fmtUsd2(safeMid),
+    lowFormatted: fmtUsd2(safeLow),
+    highFormatted: fmtUsd2(safeHigh),
+    frontRunLimitPrice: roundPrice(frontRunLimitPrice),
+    frontRunFormatted: fmtUsd2(frontRunLimitPrice),
+    clearanceStopPrice: roundPrice(clearanceStopPrice),
+    clearanceStopFormatted: fmtUsd2(clearanceStopPrice),
+    deltaUsdFormatted,
+  };
+}
+
 interface SwingClusterCandidate {
   price: number;
   side: 'SHORT_LIQ' | 'LONG_LIQ';

@@ -30,6 +30,7 @@ import type {
   StrategyConfig,
   TimeframeKey,
 } from '../engine/types';
+import { StrategyPerformanceHeatmapPanel } from './StrategyPerformanceHeatmapPanel';
 import { WalkForwardCalibratorPanel } from './WalkForwardCalibratorPanel';
 
 interface BacktestJournalViewProps {
@@ -1150,6 +1151,12 @@ export function BacktestJournalView({
           </>
         ) : null}
       </section>
+
+      {/* Strategy Performance Heatmap (Day-of-Week × Hour-of-Day) */}
+      <StrategyPerformanceHeatmapPanel
+        backtestTrades={report.trades}
+        liveTrades={liveTrades}
+      />
 
       {/* Long/Short & Market Regime Breakdown */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

@@ -72,6 +72,7 @@ export const DEFAULT_STRATEGY_CONFIG: StrategyConfig = {
   autoEntryMode: 'ADAPTIVE_HYBRID',
   autoMinSetupGrade: 'B',
   enableTrailingStopAfterTp1: true,
+  autoAdjustSlTpByVolatility: true,
   autoCooldownMinutes: 5,
   maxDailyAutoTrades: 8,
   useBreakEvenAfterTp1: true,
@@ -2608,8 +2609,10 @@ export function runPipelineCycle(params: {
         }
 
         const tp1GrossEstimate = pos.tp1Hit
-          ? (isLong ? pos.takeProfit1 - pos.entryPrice : pos.entryPrice - pos.takeProfit1) *
-            Math.max(0, pos.sizeBtc - pos.remainingBtc)
+          ? pos.realizedPartialGrossPnl !== undefined
+            ? pos.realizedPartialGrossPnl
+            : (isLong ? pos.takeProfit1 - pos.entryPrice : pos.entryPrice - pos.takeProfit1) *
+              Math.max(0, pos.sizeBtc - pos.remainingBtc)
           : 0;
 
         closedTrade = buildClosedTradeRecord({
@@ -2636,11 +2639,12 @@ export function runPipelineCycle(params: {
               : 0;
           if (halfSize > 0 && prevRemain - halfSize >= 0.0001) {
             const partialExitFee = pos.takeProfit1 * halfSize * TAKER_FEE_RATE;
-            const partialPnl =
+            const partialGross =
               (isLong ? pos.takeProfit1 - pos.entryPrice : pos.entryPrice - pos.takeProfit1) *
-                halfSize -
-              partialExitFee;
+              halfSize;
+            const partialPnl = partialGross - partialExitFee;
             pos.realizedPartialPnl += partialPnl;
+            pos.realizedPartialGrossPnl = (pos.realizedPartialGrossPnl ?? 0) + partialGross;
             pos.feesPaidUsd += partialExitFee;
             pos.remainingBtc = Number(Math.max(0.0001, prevRemain - halfSize).toFixed(4));
             pos.marginUsedUsd =
@@ -2665,7 +2669,7 @@ export function runPipelineCycle(params: {
           }
         }
 
-        if (hitTp2 && pos.remainingBtc >= 0) {
+        if (hitTp2 && pos.remainingBtc > 0) {
           const rawExitPrice = pos.takeProfit2;
           const slipImpact = rawExitPrice * slippageRate;
           const effectiveExit = isLong ? rawExitPrice - slipImpact : rawExitPrice + slipImpact;
@@ -2689,8 +2693,10 @@ export function runPipelineCycle(params: {
           updatedEquity += remainNetPnl - effectiveFunding;
 
           const tp1GrossEstimate = pos.tp1Hit
-            ? (isLong ? pos.takeProfit1 - pos.entryPrice : pos.entryPrice - pos.takeProfit1) *
-              Math.max(0, pos.sizeBtc - pos.remainingBtc)
+            ? pos.realizedPartialGrossPnl !== undefined
+              ? pos.realizedPartialGrossPnl
+              : (isLong ? pos.takeProfit1 - pos.entryPrice : pos.entryPrice - pos.takeProfit1) *
+                Math.max(0, pos.sizeBtc - pos.remainingBtc)
             : 0;
 
           closedTrade = buildClosedTradeRecord({
@@ -2983,6 +2989,7 @@ export function runPipelineCycle(params: {
           notionalUsd: notional,
           tp1Hit: false,
           realizedPartialPnl: -makerFee,
+          realizedPartialGrossPnl: 0,
           feesPaidUsd: makerFee,
           fundingPaidUsd: 0,
           slippagePaidUsd: 0,
@@ -3023,15 +3030,20 @@ export function runPipelineCycle(params: {
         pendingFilledThisBar = true;
         workingPendingOrder = null;
       } else {
-        const nextBarsLeft = workingPendingOrder.barsRemaining - 1;
-        if (nextBarsLeft <= 0) {
-          pendingInvalidationNote = `Hết hạn TTL (${workingPendingOrder.expiresAfterBars} nến) lệnh chờ Pullback ${workingPendingOrder.side} @ $${workingPendingOrder.limitPrice.toLocaleString('en-US')}.`;
-          workingPendingOrder = null;
-        } else {
-          workingPendingOrder = {
-            ...workingPendingOrder,
-            barsRemaining: nextBarsLeft,
-          };
+        const lastEvalTime =
+          workingPendingOrder.lastEvaluatedCandleTime ?? workingPendingOrder.createdCandleTime;
+        if (lastCandle.time > lastEvalTime) {
+          const nextBarsLeft = workingPendingOrder.barsRemaining - 1;
+          if (nextBarsLeft <= 0) {
+            pendingInvalidationNote = `Hết hạn TTL (${workingPendingOrder.expiresAfterBars} nến) lệnh chờ Pullback ${workingPendingOrder.side} @ $${workingPendingOrder.limitPrice.toLocaleString('en-US')}.`;
+            workingPendingOrder = null;
+          } else {
+            workingPendingOrder = {
+              ...workingPendingOrder,
+              barsRemaining: nextBarsLeft,
+              lastEvaluatedCandleTime: lastCandle.time,
+            };
+          }
         }
       }
     }
@@ -3144,6 +3156,7 @@ export function runPipelineCycle(params: {
       notionalUsd: notional,
       tp1Hit: false,
       realizedPartialPnl: -entryFee,
+      realizedPartialGrossPnl: 0,
       feesPaidUsd: entryFee,
       fundingPaidUsd: 0,
       slippagePaidUsd: slippageUsd,
@@ -3217,6 +3230,7 @@ export function runPipelineCycle(params: {
         regime,
         createdAt: now,
         createdCandleTime: lastCandle.time,
+        lastEvaluatedCandleTime: lastCandle.time,
         expiresAfterBars: autoEntryPlan.expiryBars,
         barsRemaining: autoEntryPlan.expiryBars,
         pullbackDiscountBps: autoEntryPlan.pullbackDiscountBps,
@@ -3819,6 +3833,7 @@ export function createManualPosition(params: {
     notionalUsd: notional,
     tp1Hit: false,
     realizedPartialPnl: -plan.entryFee,
+    realizedPartialGrossPnl: 0,
     feesPaidUsd: plan.entryFee,
     fundingPaidUsd: 0,
     slippagePaidUsd: plan.slippageUsd,
@@ -3893,6 +3908,8 @@ export function closePositionAtMarket(params: {
     const remainBtc = remainBtcCandidate;
     const exitFee = effectiveExit * closeBtc * TAKER_FEE_RATE;
     const exitSlip = slipImpact * closeBtc;
+    const partialGross =
+      (isLong ? exitPrice - position.entryPrice : position.entryPrice - exitPrice) * closeBtc;
     const partialPnl = priceDiff * closeBtc - exitFee;
     const updatedEquity = Number((equity + partialPnl).toFixed(2));
     const unrealized = priceDiff * remainBtc;
@@ -3921,6 +3938,9 @@ export function closePositionAtMarket(params: {
       stopLoss: nextSl,
       tp1Hit: true,
       realizedPartialPnl: Number((position.realizedPartialPnl + partialPnl).toFixed(2)),
+      realizedPartialGrossPnl: Number(
+        ((position.realizedPartialGrossPnl ?? 0) + partialGross).toFixed(2),
+      ),
       feesPaidUsd: Number((position.feesPaidUsd + exitFee).toFixed(2)),
       slippagePaidUsd: Number((position.slippagePaidUsd + exitSlip).toFixed(2)),
       unrealizedPnl: Number(unrealized.toFixed(2)),
@@ -3952,7 +3972,9 @@ export function closePositionAtMarket(params: {
   const remainGross = grossDiff * position.remainingBtc;
   const partialGross =
     position.tp1Hit && position.remainingBtc < position.sizeBtc
-      ? position.realizedPartialPnl + position.feesPaidUsd
+      ? position.realizedPartialGrossPnl !== undefined
+        ? position.realizedPartialGrossPnl
+        : position.realizedPartialPnl + position.feesPaidUsd
       : 0;
 
   const updatedEquity = Number((equity + remainPnl).toFixed(2));

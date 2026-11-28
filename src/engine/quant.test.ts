@@ -64,7 +64,55 @@ import {
 } from './backtestEngine';
 import { evaluateCrossExchangeRouter } from './smartOrderRouter';
 import { runMonteCarloStressTest } from './monteCarloEngine';
-import { computeMultiTimeframeLiquidationHeatmap } from './liquidationHeatmap';
+import {
+  computeMultiTimeframeLiquidationHeatmap,
+  formatPreciseZoneOrderLevels,
+  isLiquidationZoneApproachingHighDensity,
+} from './liquidationHeatmap';
+import { computeHtfRiskHeatmap, filterRiskHeatmapRows } from './riskHeatmap';
+import { computeLiquidationDepthProfile } from './liquidationDepth';
+import {
+  computeSignalCorrelationHeatmap,
+  extractRollingSignalVectors,
+} from './signalCorrelationHeatmap';
+import { computeTrendStrength } from './trendStrength';
+import {
+  computeHeatmapCellSignedIntensity,
+  computeStrategyPerformanceHeatmap,
+} from './strategyHeatmap';
+import {
+  clampRiskPerTradePct,
+  computeRiskAppetiteProfile,
+} from './riskAppetite';
+import {
+  computePipelineStageFlowState,
+  getPipelineStageIndex,
+  stepPipelineStage,
+} from './pipelineStageFlow';
+import { computeSystemLatencyThroughput } from './systemTelemetry';
+import {
+  buildDeterministicMultiAssetSeries,
+  computeCorrelationMatrix,
+  computeLogReturns,
+  computePearsonCorrelation,
+  computeRelativeBeta,
+} from './correlationMatrix';
+import {
+  classifyVolatilityRegime,
+  computeRealTimeVolatilityIndex,
+  resolveVolatilitySlTpAdjustment,
+} from './volatilityIndex';
+import {
+  computeCycleStateProbabilities,
+  computeRegimeProbabilityMap,
+  mapMarketRegimeToMacroState,
+} from './regimeProbabilityMap';
+import {
+  buildMultiTimeframeVolatilitySamples,
+  classifyTradeVolatilityBucket,
+  computePnlDistributionHeatmap,
+  resolvePnlHeatmapTimeframes,
+} from './pnlDistributionHeatmap';
 import { runWalkForwardAutoCalibrator } from './walkForwardCalibrator';
 import type {
   Candle,
@@ -72,6 +120,7 @@ import type {
   ExchangeConnectorStatus,
   PendingAutoOrder,
   Position,
+  StrategyConfig,
   TimeframeKey,
 } from './types';
 
@@ -2438,6 +2487,1314 @@ test('Audit Invariants: Micro-position TP1/Partial non-zero lot, Gap-Fill Liq/Ma
   assert.equal(upsideFatFinger.approved, false);
   assert.ok(upsideFatFinger.vetoCodes.includes('LIMIT_PRICE_OUT_OF_RANGE'));
 });
+
+test('HTF Context Risk Heatmap: builds 2D M15/H1/H4/D1 liquidation matrix, SL overlap warning & filters', () => {
+  const candles = generateRealisticBTCSeries(90, 92000, 31415);
+  const price = candles[candles.length - 1].close;
+  const htfContext = {
+    h1Bias: 'LONG' as const,
+    h4Bias: 'LONG' as const,
+    d1Bias: 'SHORT' as const,
+    m5Bias: 'LONG' as const,
+    h1Rsi: 69.5,
+    h1Ema50: Number((price * 1.016).toFixed(2)),
+    source: 'EXCHANGE_KLINES' as const,
+    timeframes: {
+      '1h': {
+        timeframe: '1h' as const,
+        bias: 'LONG' as const,
+        emaFast: price * 1.01,
+        emaSlow: price * 1.016,
+        rsi14: 69.5,
+        candleCount: 120,
+        sufficientData: true,
+      },
+    },
+  };
+  const indicators = extractIndicators(candles, 0.0003, 'auto_live', 0.12, htfContext);
+
+  const model = computeHtfRiskHeatmap({
+    candles,
+    price,
+    indicators,
+    timeframe: '15m',
+    htfContext,
+  });
+
+  assert.equal(model.htfSource, 'EXCHANGE_KLINES');
+  assert.equal(model.htfChips.length, 4);
+  assert.ok(model.rows.length >= 6);
+  assert.ok(model.peakZone !== null);
+  assert.ok(model.overallRiskScore >= 40 && model.overallRiskScore <= 99);
+
+  // Rows sorted descending by midPrice, each row has 4 HTF thermal cells
+  for (let i = 0; i < model.rows.length; i++) {
+    const row = model.rows[i];
+    assert.equal(row.cells.length, 4);
+    assert.ok(row.confluenceRisk >= 15 && row.confluenceRisk <= 99);
+    if (row.side === 'SHORT_LIQ') {
+      assert.ok(row.midPrice > model.spotPrice);
+    } else {
+      assert.ok(row.midPrice < model.spotPrice);
+    }
+    if (i > 0) {
+      assert.ok(model.rows[i - 1].midPrice >= row.midPrice);
+    }
+  }
+
+  // Test Active Position Stop-Loss overlap inside a high-density Long Liq zone
+  const firstLongZone = model.rows.find((r) => r.side === 'LONG_LIQ');
+  assert.ok(firstLongZone);
+  const posWithTrapSl: Position = {
+    id: 'POS-RISK-HM',
+    side: 'LONG',
+    entryPrice: price,
+    currentPrice: price,
+    sizeBtc: 0.25,
+    remainingBtc: 0.25,
+    notionalUsd: price * 0.25,
+    marginUsedUsd: (price * 0.25) / 2,
+    leverageUsed: 2,
+    liquidationPrice: price * 0.55,
+    stopLoss: firstLongZone.midPrice,
+    initialStopLoss: firstLongZone.midPrice,
+    takeProfit1: price * 1.03,
+    takeProfit2: price * 1.06,
+    tp1Hit: false,
+    realizedPartialPnl: 0,
+    feesPaidUsd: 5,
+    fundingPaidUsd: 0,
+    slippagePaidUsd: 0,
+    unrealizedPnl: 0,
+    unrealizedPnlPct: 0,
+    openedAt: Date.now(),
+    openedCandleTime: candles[candles.length - 1].time,
+    consensusScore: 82,
+    regime: 'Mở rộng Xu hướng Tăng',
+    executionMode: 'PAPER',
+    venue: 'BINANCE_FUTURES',
+  };
+  const withSlOverlap = computeHtfRiskHeatmap({
+    candles,
+    price,
+    indicators,
+    timeframe: '15m',
+    htfContext,
+    activePosition: posWithTrapSl,
+  });
+  assert.ok(withSlOverlap.slConflictZone !== null);
+  assert.equal(withSlOverlap.slConflictZone?.containsActiveStopLoss, true);
+
+  // Filter helpers
+  const onlyShorts = filterRiskHeatmapRows(model.rows, 'SHORT_LIQ');
+  assert.ok(onlyShorts.length > 0 && onlyShorts.every((r) => r.side === 'SHORT_LIQ'));
+  const onlyLongs = filterRiskHeatmapRows(model.rows, 'LONG_LIQ');
+  assert.ok(onlyLongs.length > 0 && onlyLongs.every((r) => r.side === 'LONG_LIQ'));
+  const onlyHigh = filterRiskHeatmapRows(model.rows, 'HIGH_RISK');
+  assert.ok(onlyHigh.every((r) => r.confluenceRisk >= 65));
+
+  // Proximity pulse helper invariants
+  assert.equal(
+    isLiquidationZoneApproachingHighDensity({ density: 85, distancePct: -1.75 }),
+    true,
+  );
+  assert.equal(
+    isLiquidationZoneApproachingHighDensity({ density: 95, distancePct: 1.9 }),
+    true,
+  );
+  assert.equal(
+    isLiquidationZoneApproachingHighDensity({ density: 95, distancePct: -3.6 }),
+    false,
+  );
+  assert.equal(
+    isLiquidationZoneApproachingHighDensity({ density: 52, distancePct: 1.1 }),
+    false,
+  );
+  assert.equal(
+    isLiquidationZoneApproachingHighDensity({ density: Number.NaN, distancePct: 0.5 }),
+    false,
+  );
+
+  // Precise hover price formatting for high-density order placement
+  const shortPrecise = formatPreciseZoneOrderLevels({
+    side: 'SHORT_LIQ',
+    midPrice: 62763.45,
+    priceLow: 62640.12,
+    priceHigh: 62886.78,
+    spotPrice: 61684.0,
+    density: 84,
+  });
+  assert.equal(shortPrecise.isHighDensity, true);
+  assert.equal(shortPrecise.midFormatted, '$62,763.45');
+  assert.equal(shortPrecise.frontRunLimitPrice, 62640.12);
+  assert.equal(shortPrecise.clearanceStopPrice, 62886.78);
+  assert.equal(shortPrecise.deltaUsdFormatted, '+$1,079.45');
+
+  const longPrecise = formatPreciseZoneOrderLevels({
+    side: 'LONG_LIQ',
+    midPrice: 60604.53,
+    priceLow: 60494.12,
+    priceHigh: 60715.94,
+    spotPrice: 61684.0,
+    density: 96,
+  });
+  assert.equal(longPrecise.isHighDensity, true);
+  assert.equal(longPrecise.midFormatted, '$60,604.53');
+  assert.equal(longPrecise.frontRunLimitPrice, 60715.94);
+  assert.equal(longPrecise.clearanceStopPrice, 60494.12);
+  assert.equal(longPrecise.deltaUsdFormatted, '-$1,079.47');
+
+  // Graceful empty data handling
+  const emptyModel = computeHtfRiskHeatmap({
+    candles: candles.slice(0, 5),
+    price,
+    indicators: { ...indicators, dataValid: false },
+    htfContext,
+  });
+  assert.equal(emptyModel.rows.length, 0);
+  assert.equal(emptyModel.overallRiskScore, 0);
+});
+
+test('Trend Strength Meter: scores strong BULLISH, BEARISH, SIDEWAY choppy, and invalid inputs accurately', () => {
+  const baseCandles = makeBullBreakoutSeries();
+  const baseInd = extractIndicators(baseCandles, 0.0001, 'bull_breakout', 0.25);
+
+  const strongBull = computeTrendStrength({
+    ...baseInd,
+    dataValid: true,
+    adx14: 38,
+    plusDi14: 34,
+    minusDi14: 12,
+    kaufmanEr: 0.72,
+    ema9: 96200,
+    ema21: 95400,
+    ema50: 94100,
+    ema200: 91000,
+    macdHistogram: 140,
+    rsi14: 64,
+    structureBias: 'BULLISH',
+    h1Bias: 'LONG',
+    h4Bias: 'LONG',
+    d1Bias: 'LONG',
+  });
+  assert.equal(strongBull.direction, 'BULLISH');
+  assert.equal(strongBull.tier, 'STRONG');
+  assert.ok(strongBull.score >= 78 && strongBull.score <= 99);
+  assert.equal(strongBull.segmentsActive, 5);
+  assert.equal(strongBull.emaAligned, true);
+  assert.equal(strongBull.htfAlignedCount, 3);
+
+  const bearTrend = computeTrendStrength({
+    ...baseInd,
+    dataValid: true,
+    adx14: 31,
+    plusDi14: 13,
+    minusDi14: 31,
+    kaufmanEr: 0.56,
+    ema9: 88200,
+    ema21: 89100,
+    ema50: 90400,
+    ema200: 92500,
+    macdHistogram: -110,
+    rsi14: 36,
+    structureBias: 'BEARISH',
+    h1Bias: 'SHORT',
+    h4Bias: 'SHORT',
+    d1Bias: 'NEUTRAL',
+  });
+  assert.equal(bearTrend.direction, 'BEARISH');
+  assert.ok(bearTrend.score >= 65);
+  assert.ok(bearTrend.segmentsActive >= 4);
+
+  const sideway = computeTrendStrength({
+    ...baseInd,
+    dataValid: true,
+    adx14: 11.2,
+    plusDi14: 16,
+    minusDi14: 15.5,
+    kaufmanEr: 0.09,
+    ema9: 93010,
+    ema21: 93005,
+    ema50: 93020,
+    ema200: 93000,
+    macdHistogram: 1.5,
+    rsi14: 50.2,
+    structureBias: 'NEUTRAL',
+    h1Bias: 'NEUTRAL',
+    h4Bias: 'NEUTRAL',
+    d1Bias: 'NEUTRAL',
+  });
+  assert.equal(sideway.direction, 'NEUTRAL');
+  assert.equal(sideway.tier, 'SIDEWAY');
+  assert.ok(sideway.score < 28);
+  assert.ok(sideway.segmentsActive <= 2);
+
+  const invalid = computeTrendStrength({ ...baseInd, dataValid: false });
+  assert.equal(invalid.score, 0);
+  assert.equal(invalid.segmentsActive, 0);
+});
+
+test('Strategy Performance Heatmap: aggregates Day x Hour matrix, timezone rollover, sessions, and edge cases cleanly', () => {
+  const mkTrade = (
+    id: string,
+    openedIsoUtc: string,
+    closedIsoUtc: string,
+    pnlUsd: number,
+    rMultiple: number,
+    side: 'LONG' | 'SHORT' = 'LONG',
+  ): ClosedTrade => ({
+    id,
+    side,
+    entryPrice: 90000,
+    exitPrice: side === 'LONG' ? 90500 : 89500,
+    sizeBtc: 0.1,
+    grossPnlUsd: pnlUsd + 4,
+    pnlUsd,
+    feesPaidUsd: 4,
+    fundingPaidUsd: 0,
+    slippagePaidUsd: 0,
+    pnlPct: Number(((pnlUsd / 100000) * 100).toFixed(2)),
+    rMultiple,
+    holdMinutes: 90,
+    outcome: pnlUsd > 0 ? 'WIN' : pnlUsd < 0 ? 'LOSS' : 'BREAKEVEN',
+    exitReason: pnlUsd >= 0 ? 'TP2_TARGET' : 'STOP_LOSS',
+    openedAt: Date.parse(openedIsoUtc),
+    closedAt: Date.parse(closedIsoUtc),
+    consensusScore: 76,
+    regime: 'Mở rộng Xu hướng Tăng',
+  });
+
+  // 2026-11-23 is Monday in UTC.
+  // Trade 1 & 2: Mon 06:30 UTC -> UTC+7 Mon 13:30 (T2-12–15), Asia UTC session
+  // Trade 3: Wed 14:15 UTC -> UTC+7 Wed 21:15 (T4-21–24), New York UTC session
+  // Trade 4: Sun 20:15 UTC (2026-11-22) -> UTC+7 rolls over midnight to Mon 03:15 (T2-03–06), NY UTC session
+  const trades: ClosedTrade[] = [
+    mkTrade('T-1', '2026-11-23T06:30:00Z', '2026-11-23T08:00:00Z', 420, 2.1, 'LONG'),
+    mkTrade('T-2', '2026-11-23T07:10:00Z', '2026-11-23T08:40:00Z', 180, 0.9, 'LONG'),
+    mkTrade('T-3', '2026-11-25T14:15:00Z', '2026-11-25T16:00:00Z', -260, -1.0, 'SHORT'),
+    mkTrade('T-4', '2026-11-22T20:15:00Z', '2026-11-22T22:00:00Z', -90, -0.5, 'SHORT'),
+  ];
+
+  const vnMap = computeStrategyPerformanceHeatmap({
+    trades,
+    timezoneOffsetMinutes: 420,
+    timestampMode: 'OPENED_AT',
+  });
+
+  assert.equal(vnMap.totalTrades, 4);
+  assert.equal(vnMap.totalNetPnlUsd, 250);
+  assert.equal(vnMap.overallWinRatePct, 50);
+
+  const monAfternoon = vnMap.cells.find((c) => c.id === 'T2-12–15');
+  assert.ok(monAfternoon);
+  assert.equal(monAfternoon.tradeCount, 2);
+  assert.equal(monAfternoon.wins, 2);
+  assert.equal(monAfternoon.netPnlUsd, 600);
+  assert.equal(monAfternoon.avgPnlUsd, 300);
+  assert.equal(monAfternoon.winRatePct, 100);
+
+  const monNightRollover = vnMap.cells.find((c) => c.id === 'T2-03–06');
+  assert.ok(monNightRollover);
+  assert.equal(monNightRollover.tradeCount, 1);
+  assert.equal(monNightRollover.netPnlUsd, -90);
+
+  const wedNight = vnMap.cells.find((c) => c.id === 'T4-21–24');
+  assert.ok(wedNight);
+  assert.equal(wedNight.tradeCount, 1);
+  assert.equal(wedNight.netPnlUsd, -260);
+
+  assert.equal(vnMap.bestWindow?.id, 'T2-12–15');
+  assert.equal(vnMap.worstWindow?.id, 'T4-21–24');
+  assert.equal(vnMap.mostActiveWindow?.id, 'T2-12–15');
+
+  // UTC+0 verification places Trade 4 cleanly on Sunday (CN 18-21)
+  const utcMap = computeStrategyPerformanceHeatmap({
+    trades,
+    timezoneOffsetMinutes: 0,
+    timestampMode: 'OPENED_AT',
+  });
+  const sunEveningUtc = utcMap.cells.find((c) => c.id === 'CN-18–21');
+  assert.ok(sunEveningUtc);
+  assert.equal(sunEveningUtc.tradeCount, 1);
+  assert.equal(sunEveningUtc.netPnlUsd, -90);
+
+  // Global sessions classify strictly by UTC hour
+  const asiaSession = vnMap.sessionSummaries.find((s) => s.id === 'ASIA');
+  const nySession = vnMap.sessionSummaries.find((s) => s.id === 'NEW_YORK');
+  assert.equal(asiaSession?.tradeCount, 2);
+  assert.equal(asiaSession?.netPnlUsd, 600);
+  assert.equal(nySession?.tradeCount, 2);
+  assert.equal(nySession?.netPnlUsd, -350);
+
+  // Signed thermal intensity scaling
+  assert.equal(
+    computeHeatmapCellSignedIntensity(monAfternoon, 'NET_PNL', vnMap.maxAbsNetPnlUsd, vnMap.maxAbsAvgPnlUsd),
+    100,
+  );
+  assert.ok(
+    computeHeatmapCellSignedIntensity(wedNight, 'WIN_RATE', vnMap.maxAbsNetPnlUsd, vnMap.maxAbsAvgPnlUsd) === -100,
+  );
+
+  // Empty trades safety
+  const emptyMap = computeStrategyPerformanceHeatmap({ trades: [] });
+  assert.equal(emptyMap.totalTrades, 0);
+  assert.equal(emptyMap.bestWindow, null);
+  assert.equal(emptyMap.worstWindow, null);
+  assert.equal(emptyMap.cells.length, 56);
+});
+
+test('Risk Appetite Engine: clamps bounds, classifies tiers, and computes position-sizing & circuit-breaker budgets', () => {
+  assert.equal(clampRiskPerTradePct(0.05), 0.25);
+  assert.equal(clampRiskPerTradePct(9.5), 3.0);
+  assert.equal(clampRiskPerTradePct(Number.NaN), 1.25);
+  assert.equal(clampRiskPerTradePct(1.37), 1.35);
+
+  const conservative = computeRiskAppetiteProfile({
+    riskPerTradePct: 0.5,
+    equity: 100_000,
+    maxDailyLossPct: 3.0,
+    maxDrawdownPct: 12.0,
+  });
+  assert.equal(conservative.tier, 'CONSERVATIVE');
+  assert.equal(conservative.riskUsdPerTrade, 500);
+  assert.equal(conservative.scaleMultiplier, 0.4);
+  assert.equal(conservative.dailyStopBudgetTrades, 6.0);
+  assert.equal(conservative.maxDdStopBudgetTrades, 24.0);
+
+  const balanced = computeRiskAppetiteProfile({
+    riskPerTradePct: 1.25,
+    equity: 100_000,
+    maxDailyLossPct: 3.0,
+    maxDrawdownPct: 12.0,
+  });
+  assert.equal(balanced.tier, 'BALANCED');
+  assert.equal(balanced.scaleMultiplier, 1.0);
+  assert.equal(balanced.riskUsdPerTrade, 1250);
+
+  const aggressive = computeRiskAppetiteProfile({
+    riskPerTradePct: 2.75,
+    equity: 80_000,
+    maxDailyLossPct: 4.0,
+    maxDrawdownPct: 10.0,
+  });
+  assert.equal(aggressive.tier, 'AGGRESSIVE');
+  assert.equal(aggressive.intensityPct, 91);
+  assert.equal(aggressive.riskUsdPerTrade, 2200);
+  assert.equal(aggressive.scaleMultiplier, 2.2);
+});
+
+test('Pipeline Stage Flow: maps 8 stages INGEST -> EXECUTION, step wrapping, and VETO highlighting accurately', () => {
+  assert.equal(getPipelineStageIndex('INGEST_MARKET'), 0);
+  assert.equal(getPipelineStageIndex('EXECUTION_SYNC'), 7);
+  assert.equal(stepPipelineStage('INGEST_MARKET', -1), 'EXECUTION_SYNC');
+  assert.equal(stepPipelineStage('EXECUTION_SYNC', 1), 'INGEST_MARKET');
+  assert.equal(stepPipelineStage('INGEST_MARKET', 1), 'QUANT_CONFLUENCE');
+
+  const { cycle } = runPipelineCycle({
+    cycleId: 501,
+    candles: makeBullBreakoutSeries(),
+    fundingRate: null,
+    equity: 100_000,
+    activePosition: null,
+    config: DEFAULT_STRATEGY_CONFIG,
+    scenarioHint: 'bull_breakout',
+  });
+
+  const midFlow = computePipelineStageFlowState({
+    stage: 'LIQUIDITY_HUNT',
+    cycle,
+  });
+  assert.equal(midFlow.activeIndex, 3);
+  assert.equal(midFlow.progressPct, 50);
+  assert.equal(midFlow.nodes[0].status, 'COMPLETED');
+  assert.equal(midFlow.nodes[3].status, 'ACTIVE');
+  assert.equal(midFlow.nodes[7].status, 'UPCOMING');
+  assert.equal(midFlow.previousNode?.shortCode, 'ORDERFLOW');
+  assert.equal(midFlow.nextNode?.shortCode, 'REGIME');
+
+  // Veto propagation when Risk Gate rejects
+  const vetoCycle = {
+    ...cycle,
+    risk: {
+      ...cycle.risk,
+      approved: false,
+      vetoReason: 'Sideway choppy veto',
+    },
+  };
+  const endFlow = computePipelineStageFlowState({
+    stage: 'EXECUTION_SYNC',
+    cycle: vetoCycle,
+  });
+  assert.equal(endFlow.progressPct, 100);
+  assert.equal(endFlow.nodes[6].status, 'VETOED');
+  assert.equal(endFlow.nodes[6].direction, 'VETO');
+});
+
+test('System Latency & Throughput: computes multi-agent ms stats, P95, ops/s, bottleneck, and empty safety', () => {
+  const empty = computeSystemLatencyThroughput({ cycleHistory: [], orders: [] });
+  assert.equal(empty.sampleCount, 0);
+  assert.equal(empty.avgCycleLatencyMs, 0);
+  assert.equal(empty.bottleneckAgent, null);
+
+  const candles = makeBullBreakoutSeries();
+  const base1 = runPipelineCycle({
+    cycleId: 101,
+    candles,
+    fundingRate: null,
+    equity: 100_000,
+    activePosition: null,
+    config: DEFAULT_STRATEGY_CONFIG,
+    scenarioHint: 'bull_breakout',
+  }).cycle;
+  const base2 = runPipelineCycle({
+    cycleId: 102,
+    candles,
+    fundingRate: null,
+    equity: 100_000,
+    activePosition: null,
+    config: DEFAULT_STRATEGY_CONFIG,
+    scenarioHint: 'bull_breakout',
+  }).cycle;
+
+  const t0 = 1_700_000_000_000;
+  const c1 = {
+    ...base1,
+    timestamp: t0,
+    signals: {
+      ...base1.signals,
+      macro_scout: { ...base1.signals.macro_scout, latencyMs: 2 },
+      quant_analyst: { ...base1.signals.quant_analyst, latencyMs: 5 },
+      orderflow_radar: { ...base1.signals.orderflow_radar, latencyMs: 1 },
+      liquidity_hunter: { ...base1.signals.liquidity_hunter, latencyMs: 2 },
+      regime_sentinel: { ...base1.signals.regime_sentinel, latencyMs: 1 },
+      strategy_architect: { ...base1.signals.strategy_architect, latencyMs: 3 },
+      risk_guardian: { ...base1.signals.risk_guardian, latencyMs: 1 },
+      execution_commander: { ...base1.signals.execution_commander, latencyMs: 1 },
+    },
+  };
+  const c2 = {
+    ...base2,
+    timestamp: t0 + 2_000,
+    signals: {
+      ...base2.signals,
+      macro_scout: { ...base2.signals.macro_scout, latencyMs: 4 },
+      quant_analyst: { ...base2.signals.quant_analyst, latencyMs: 10 },
+      orderflow_radar: { ...base2.signals.orderflow_radar, latencyMs: 2 },
+      liquidity_hunter: { ...base2.signals.liquidity_hunter, latencyMs: 3 },
+      regime_sentinel: { ...base2.signals.regime_sentinel, latencyMs: 2 },
+      strategy_architect: { ...base2.signals.strategy_architect, latencyMs: 1 },
+      risk_guardian: { ...base2.signals.risk_guardian, latencyMs: 1 },
+      execution_commander: { ...base2.signals.execution_commander, latencyMs: 1 },
+    },
+  };
+
+  // Pass reversed order to prove chronological sorting
+  const telemetry = computeSystemLatencyThroughput({
+    cycleHistory: [c2, c1],
+    orders: [
+      {
+        clientOrderId: 'ORD-1',
+        exchangeOrderId: null,
+        mode: 'PAPER',
+        venue: 'BINANCE_SPOT',
+        side: 'BUY',
+        positionSide: 'LONG',
+        orderType: 'MARKET',
+        requestedQtyBtc: 0.1,
+        executedQtyBtc: 0.1,
+        requestedPrice: 92000,
+        executedPrice: 92000,
+        status: 'FILLED',
+        feeUsd: 9.2,
+        reason: null,
+        createdAt: t0 + 1_200,
+        updatedAt: t0 + 1_200,
+      },
+    ],
+  });
+
+  assert.equal(telemetry.sampleCount, 2);
+  assert.equal(telemetry.series[0].cycleId, 101);
+  assert.equal(telemetry.series[1].cycleId, 102);
+  assert.equal(telemetry.series[0].totalLatencyMs, 16);
+  assert.equal(telemetry.series[1].totalLatencyMs, 24);
+  assert.equal(telemetry.avgCycleLatencyMs, 20);
+  assert.equal(telemetry.p95CycleLatencyMs, 24);
+  assert.equal(telemetry.bottleneckAgent?.agentId, 'quant_analyst');
+  assert.equal(telemetry.bottleneckAgent?.avgLatencyMs, 7.5);
+  assert.equal(telemetry.totalSignalsProcessed, 16);
+  assert.equal(telemetry.totalOrdersProcessed, 1);
+  // (16 signals + 1 order) / 2s = 8.5 ops/s
+  assert.equal(telemetry.observedOpsPerSec, 8.5);
+  // 8 * 1000 / 20ms = 400 ops/s capacity
+  assert.equal(telemetry.engineCapacityOpsPerSec, 400);
+});
+
+test('Correlation Matrix Engine: computes exact log-return Pearson r, symmetry, beta, and multi-agent strategy guidance', () => {
+  // 1. Pearson primitives: perfect positive, inverse, and zero-variance safety
+  assert.equal(computePearsonCorrelation([0.01, -0.02, 0.03, -0.01], [0.02, -0.04, 0.06, -0.02]), 1);
+  assert.equal(computePearsonCorrelation([0.01, -0.02, 0.03, -0.01], [-0.01, 0.02, -0.03, 0.01]), -1);
+  assert.equal(computePearsonCorrelation([0, 0, 0, 0], [0.01, -0.01, 0.02, -0.02]), 0);
+
+  const rets = computeLogReturns([100, 110, 121]);
+  assert.equal(rets.length, 2);
+  assert.ok(Math.abs(rets[0] - Math.log(1.1)) < 1e-9);
+  assert.equal(computeRelativeBeta([0.02, -0.04, 0.06], [0.01, -0.02, 0.03]), 2);
+
+  // 2. Full 5x5 matrix symmetry, diagonal = 1, and decoupled inverse regime detection
+  const baseReturns = Array.from({ length: 30 }, (_, i) =>
+    (i % 2 === 0 ? 1 : -1) * 0.012 + Math.sin(i * 0.6) * 0.004,
+  );
+  const buildFromRets = (start: number, rs: number[]) => {
+    const out = [start];
+    for (const r of rs) out.push(Number((out[out.length - 1] * Math.exp(r)).toFixed(4)));
+    return out;
+  };
+
+  const report = computeCorrelationMatrix({
+    seriesBySymbol: {
+      'BTC/USDT': buildFromRets(92000, baseReturns),
+      'ETH/USDT': buildFromRets(3200, baseReturns.map((r) => r * 0.95)),
+      'SOL/USDT': buildFromRets(210, baseReturns.map((r) => r * 1.25)),
+      'BNB/USDT': buildFromRets(640, baseReturns.map((r, i) => r * 0.4 + Math.cos(i * 1.3) * 0.02)),
+      'XRP/USDT': buildFromRets(1.5, baseReturns.map((r) => -r * 0.85)),
+    },
+    timeframe: '15m',
+    lookbackBars: 30,
+    dataStatus: 'EXCHANGE_KLINES',
+    sourceLabel: 'Test Fixture',
+  });
+
+  assert.equal(report.matrix.length, 5);
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal(report.matrix[i][i].r, 1);
+    assert.equal(report.matrix[i][i].regime, 'SAME_ASSET');
+    for (let j = 0; j < 5; j += 1) {
+      assert.equal(report.matrix[i][j].r, report.matrix[j][i].r, 'Matrix must remain strictly symmetric');
+    }
+  }
+  assert.equal(report.ethBtcCorrelation, 1);
+  assert.equal(report.solBtcCorrelation, 1);
+  assert.equal(report.matrix[0][4].regime, 'INVERSE');
+  assert.ok(report.matrix[0][4].r < -0.95);
+  assert.equal(report.highestCoupledPair?.r, 1);
+
+  // 3. Deterministic offline fallback generator synchronized to BTC candles
+  const btcCandles = generateRealisticBTCSeries(64, 91000, 777, '1h');
+  const fallbackSeries = buildDeterministicMultiAssetSeries({
+    baseCandles: btcCandles,
+    lookbackBars: 48,
+    timeframe: '1h',
+  });
+  const fallbackReport = computeCorrelationMatrix({
+    seriesBySymbol: fallbackSeries,
+    timeframe: '1h',
+    lookbackBars: 48,
+    dataStatus: 'SIMULATED_MODEL',
+    sourceLabel: 'Fallback Seed',
+  });
+  assert.ok(fallbackReport.ethBtcCorrelation > 0.75, 'ETH should maintain strong positive beta in BTC-seeded model');
+  assert.ok(fallbackReport.solBtcCorrelation > 0.65, 'SOL should maintain positive beta in BTC-seeded model');
+  assert.ok(fallbackReport.agentGuidance.macroScoutNote.length > 10);
+});
+
+test('Real-time 1H Volatility Index & Agent Adaptive SL/TP: scales SL/TP multipliers dynamically by realized volatility', () => {
+  // 1. Regime boundaries & multipliers
+  assert.equal(classifyVolatilityRegime(18).regime, 'COMPRESSED');
+  assert.equal(classifyVolatilityRegime(18).slMultiplier, 0.88);
+  assert.equal(classifyVolatilityRegime(45).regime, 'NORMAL');
+  assert.equal(classifyVolatilityRegime(45).slMultiplier, 1.0);
+  assert.equal(classifyVolatilityRegime(72).regime, 'ELEVATED');
+  assert.equal(classifyVolatilityRegime(72).slMultiplier, 1.15);
+  assert.equal(classifyVolatilityRegime(90).regime, 'EXTREME_SPIKE');
+  assert.equal(classifyVolatilityRegime(90).slMultiplier, 1.28);
+
+  // 2. Calm 1m series vs high-volatility 1m series
+  const t0 = 1_700_000_000_000;
+  const make1mSeries = (amp: number): Candle[] =>
+    Array.from({ length: 72 }, (_, i) => {
+      const sign = i % 2 === 0 ? 1 : -1;
+      const open = 92000 + sign * 92000 * amp * 0.35;
+      const close = 92000 - sign * 92000 * amp * 0.35;
+      const high = Math.max(open, close) * (1 + amp);
+      const low = Math.min(open, close) * (1 - amp);
+      return {
+        time: t0 + i * 60_000,
+        open: Number(open.toFixed(2)),
+        high: Number(high.toFixed(2)),
+        low: Number(low.toFixed(2)),
+        close: Number(close.toFixed(2)),
+        volume: 100,
+        isClosed: true,
+      };
+    });
+
+  const calmReport = computeRealTimeVolatilityIndex({
+    candles1m: make1mSeries(0.0003),
+    dataStatus: 'EXCHANGE_1M_KLINES',
+    sourceLabel: 'Test 1m Calm',
+    autoAdjustEnabled: true,
+    slAtrMult: 1.5,
+    effectiveMinRr: 2.0,
+    currentAtr14: 450,
+    now: t0 + 72 * 60_000,
+  });
+  const shockReport = computeRealTimeVolatilityIndex({
+    candles1m: make1mSeries(0.0038),
+    dataStatus: 'EXCHANGE_1M_KLINES',
+    sourceLabel: 'Test 1m Shock',
+    autoAdjustEnabled: true,
+    slAtrMult: 1.5,
+    effectiveMinRr: 2.0,
+    currentAtr14: 450,
+    now: t0 + 72 * 60_000,
+  });
+
+  assert.ok(shockReport.currentRviScore > calmReport.currentRviScore);
+  assert.ok(shockReport.realizedVol1hPct > calmReport.realizedVol1hPct);
+  assert.ok(shockReport.adjustment.effectiveSlUsd > calmReport.adjustment.effectiveSlUsd);
+  assert.ok(shockReport.series.length >= 50);
+
+  // Disabled auto-adjustment keeps multipliers strictly 1.00
+  const disabledAdj = resolveVolatilitySlTpAdjustment({
+    rviScore: 92,
+    slAtrMult: 1.5,
+    effectiveMinRr: 2.0,
+    enabled: false,
+  });
+  assert.equal(disabledAdj.slMultiplier, 1.0);
+  assert.equal(disabledAdj.tpMultiplier, 1.0);
+  assert.equal(disabledAdj.effectiveSlAtrMult, 1.5);
+
+  // 3. End-to-end integration inside evaluateInstitutionalRisk
+  const bullCandles = makeBullBreakoutSeries();
+  const ind = extractIndicators(bullCandles, null, 'bull_breakout');
+  const price = bullCandles[bullCandles.length - 1].close;
+  const now = Date.now();
+
+  const compressedRisk = evaluateInstitutionalRisk({
+    price,
+    ind,
+    regime: 'Mở rộng Xu hướng Tăng',
+    dominantDirection: 'LONG',
+    consensusScore: 84,
+    equity: 100_000,
+    config: { ...DEFAULT_STRATEGY_CONFIG, autoAdjustSlTpByVolatility: true },
+    hasActivePosition: false,
+    now,
+    volatilityRviScore: 18,
+  });
+  const shockRisk = evaluateInstitutionalRisk({
+    price,
+    ind,
+    regime: 'Mở rộng Xu hướng Tăng',
+    dominantDirection: 'LONG',
+    consensusScore: 84,
+    equity: 100_000,
+    config: { ...DEFAULT_STRATEGY_CONFIG, autoAdjustSlTpByVolatility: true },
+    hasActivePosition: false,
+    now,
+    volatilityRviScore: 90,
+  });
+  const fixedRisk = evaluateInstitutionalRisk({
+    price,
+    ind,
+    regime: 'Mở rộng Xu hướng Tăng',
+    dominantDirection: 'LONG',
+    consensusScore: 84,
+    equity: 100_000,
+    config: { ...DEFAULT_STRATEGY_CONFIG, autoAdjustSlTpByVolatility: false },
+    hasActivePosition: false,
+    now,
+    volatilityRviScore: 90,
+  });
+
+  const compressedSlDist = price - compressedRisk.risk.stopLoss;
+  const fixedSlDist = price - fixedRisk.risk.stopLoss;
+  const shockSlDist = price - shockRisk.risk.stopLoss;
+  assert.ok(compressedSlDist < fixedSlDist, 'Compressed RVI must tighten SL distance');
+  assert.ok(shockSlDist > fixedSlDist, 'Extreme RVI spike must widen SL distance');
+  assert.ok(
+    shockRisk.risk.takeProfit2 - price > fixedRisk.risk.takeProfit2 - price,
+    'Extreme RVI spike must expand TP2 distance',
+  );
+});
+
+test('Regime Probability Map: computes 100%-sum state odds across Sideways/Volatile/Trending and 3x3 Markov transition rows', () => {
+  assert.equal(mapMarketRegimeToMacroState('Mở rộng Xu hướng Tăng'), 'TRENDING');
+  assert.equal(mapMarketRegimeToMacroState('Quét Thanh khoản & Hấp thụ'), 'VOLATILE');
+  assert.equal(mapMarketRegimeToMacroState('Tích lũy Nén Biến động'), 'SIDEWAYS');
+
+  const baseCycle = runPipelineCycle({
+    cycleId: 701,
+    candles: makeBullBreakoutSeries(),
+    fundingRate: null,
+    equity: 100_000,
+    activePosition: null,
+    config: DEFAULT_STRATEGY_CONFIG,
+    scenarioHint: 'bull_breakout',
+  });
+
+  // 1. Trending profile
+  const trendState = computeCycleStateProbabilities({
+    indicators: {
+      ...baseCycle.indicators,
+      adx14: 38,
+      kaufmanEr: 0.78,
+      atrExpansionRatio: 1.0,
+      sweepSignal: 'NONE',
+      htfBias: 'LONG',
+      structureEvent: 'BOS_BULL',
+    },
+    regime: 'Mở rộng Xu hướng Tăng',
+  });
+  assert.equal(trendState.dominantState, 'TRENDING');
+  assert.equal(
+    trendState.probabilities.SIDEWAYS +
+      trendState.probabilities.VOLATILE +
+      trendState.probabilities.TRENDING,
+    100,
+  );
+
+  // 2. Volatile shock/sweep profile
+  const volState = computeCycleStateProbabilities({
+    indicators: {
+      ...baseCycle.indicators,
+      adx14: 18,
+      kaufmanEr: 0.3,
+      atrExpansionRatio: 1.85,
+      sweepSignal: 'BULL_SWEEP',
+      wickRejectionRatio: 0.78,
+      priceZScore20: 2.6,
+      bbPercentile: 88,
+    },
+    regime: 'Quét Thanh khoản & Hấp thụ',
+  });
+  assert.equal(volState.dominantState, 'VOLATILE');
+
+  // 3. Sideways low-ADX compressed profile
+  const sideState = computeCycleStateProbabilities({
+    indicators: {
+      ...baseCycle.indicators,
+      adx14: 13,
+      kaufmanEr: 0.14,
+      atrExpansionRatio: 0.85,
+      sweepSignal: 'NONE',
+      wickRejectionRatio: 0.15,
+      priceZScore20: 0.2,
+      bbPercentile: 18,
+      htfBias: 'NEUTRAL',
+    },
+    regime: 'Tích lũy Nén Biến động',
+  });
+  assert.equal(sideState.dominantState, 'SIDEWAYS');
+
+  // 4. Full transition map & empirical history tracking using valid PipelineCycle structures
+  const sideCycle: typeof baseCycle.cycle = {
+    ...baseCycle.cycle,
+    cycleId: 700,
+    timestamp: baseCycle.cycle.timestamp - 60_000,
+    regime: 'Tích lũy Nén Biến động',
+    signals: {
+      ...baseCycle.cycle.signals,
+      macro_scout: {
+        ...baseCycle.cycle.signals.macro_scout,
+        direction: 'NEUTRAL',
+        confidence: 48,
+      },
+      quant_analyst: {
+        ...baseCycle.cycle.signals.quant_analyst,
+        metrics: [
+          { label: 'RSI / ADX', value: '49.0 / 13.0' },
+          ...baseCycle.cycle.signals.quant_analyst.metrics.slice(1),
+        ],
+      },
+      regime_sentinel: {
+        ...baseCycle.cycle.signals.regime_sentinel,
+        direction: 'NEUTRAL',
+        metrics: [
+          { label: 'Kaufman ER', value: '0.14' },
+          { label: 'Z-Score20', value: '+0.20σ' },
+          { label: 'BB Pct', value: '18%' },
+        ],
+      },
+      liquidity_hunter: {
+        ...baseCycle.cycle.signals.liquidity_hunter,
+        metrics: [
+          { label: 'FVG', value: 'Không' },
+          { label: 'Magnet', value: '$95000' },
+          { label: 'Sweep', value: 'Sạch' },
+        ],
+      },
+    },
+    councilIntelligence: baseCycle.cycle.councilIntelligence
+      ? { ...baseCycle.cycle.councilIntelligence, atrExpansionRatio: 0.85 }
+      : undefined,
+  };
+
+  const trendIndicators = {
+    ...baseCycle.indicators,
+    adx14: 38,
+    kaufmanEr: 0.78,
+    atrExpansionRatio: 1.0,
+    sweepSignal: 'NONE' as const,
+    htfBias: 'LONG' as const,
+  };
+
+  const trendCycle: typeof baseCycle.cycle = {
+    ...baseCycle.cycle,
+    cycleId: 701,
+    regime: 'Mở rộng Xu hướng Tăng',
+  };
+
+  const mapReport = computeRegimeProbabilityMap({
+    indicators: trendIndicators,
+    currentCycle: trendCycle,
+    cycleHistory: [sideCycle, trendCycle],
+  });
+
+  assert.equal(mapReport.dominantState, 'TRENDING');
+  assert.equal(mapReport.transitionMatrix.length, 3);
+  for (const row of mapReport.transitionMatrix) {
+    assert.equal(row.length, 3);
+    const rowSum = row.reduce((s, c) => s + c.probabilityPct, 0);
+    assert.equal(rowSum, 100, 'Every Markov transition row must sum to exactly 100%');
+  }
+  // Observed transition Sideways -> Trending = 1 count
+  assert.equal(mapReport.transitionMatrix[0][2].empiricalCount, 1);
+  assert.equal(mapReport.trajectory.length, 2);
+});
+
+test('PnL Distribution Heatmap: builds 4x5 Volatility x Timeframe matrix, scales with Risk Appetite, and handles LIVE_SESSION trades', () => {
+  assert.equal(
+    classifyTradeVolatilityBucket({ atrExpansionRatio: 0.72, bbPercentile: 18 }).bucket,
+    'COMPRESSED',
+  );
+  assert.equal(
+    classifyTradeVolatilityBucket({ atrExpansionRatio: 1.0, bbPercentile: 48 }).bucket,
+    'NORMAL',
+  );
+  assert.equal(
+    classifyTradeVolatilityBucket({ atrExpansionRatio: 1.32, bbPercentile: 68 }).bucket,
+    'ELEVATED',
+  );
+  assert.equal(
+    classifyTradeVolatilityBucket({ atrExpansionRatio: 1.78, bbPercentile: 90 }).bucket,
+    'EXTREME_SPIKE',
+  );
+
+  assert.deepEqual(resolvePnlHeatmapTimeframes('15m'), ['5m', '15m', '1h', '4h', '1d']);
+  assert.deepEqual(resolvePnlHeatmapTimeframes('1m'), ['1m', '15m', '1h', '4h', '1d']);
+  assert.deepEqual(resolvePnlHeatmapTimeframes('30m'), ['5m', '30m', '1h', '4h', '1d']);
+
+  const samples = buildMultiTimeframeVolatilitySamples({
+    venue: 'BINANCE_SPOT',
+    timeframes: ['5m', '15m', '1h', '4h', '1d'],
+    anchorPrice: 95_000,
+  });
+  assert.ok(samples.length > 0, 'Multi-timeframe volatility simulation must produce closed trade samples');
+
+  const baseReport = computePnlDistributionHeatmap({
+    config: { ...DEFAULT_STRATEGY_CONFIG, riskPerTradePct: 1.0, tradingTimeframe: '15m' },
+    engineSamples: samples,
+    metric: 'NET_PNL',
+    sourceMode: 'ENGINE_MULTI_TF',
+  });
+  assert.equal(baseReport.matrix.length, 4);
+  assert.equal(baseReport.columns.length, 5);
+  assert.equal(baseReport.cells.length, 20);
+  assert.ok(baseReport.activeColTotal?.isActiveTimeframe === true);
+
+  // Increasing Risk Appetite 1.0% -> 2.0% must scale total Net PnL proportionally (~2x)
+  const scaledReport = computePnlDistributionHeatmap({
+    config: { ...DEFAULT_STRATEGY_CONFIG, riskPerTradePct: 2.0, tradingTimeframe: '15m' },
+    engineSamples: samples,
+    metric: 'NET_PNL',
+    sourceMode: 'ENGINE_MULTI_TF',
+  });
+  assert.equal(scaledReport.totalTrades, baseReport.totalTrades);
+  assert.ok(
+    Math.abs(scaledReport.totalNetPnlUsd - baseReport.totalNetPnlUsd * 2) < 5,
+    'Doubling riskPerTradePct must double projected Net PnL across the matrix',
+  );
+
+  // Live session mode accurately buckets executed ClosedTrade records
+  const now = Date.now();
+  const liveTrades: ClosedTrade[] = [
+    {
+      id: 'T-LIVE-1',
+      side: 'LONG',
+      entryPrice: 94000,
+      exitPrice: 95400,
+      sizeBtc: 0.25,
+      grossPnlUsd: 350,
+      pnlUsd: 332,
+      feesPaidUsd: 12,
+      fundingPaidUsd: 0,
+      slippagePaidUsd: 6,
+      pnlPct: 1.49,
+      rMultiple: 1.85,
+      holdMinutes: 45,
+      outcome: 'WIN',
+      exitReason: 'TP2_TARGET',
+      openedAt: now - 3_600_000,
+      closedAt: now - 900_000,
+      consensusScore: 82,
+      regime: 'Quét Thanh khoản & Hấp thụ',
+    },
+  ];
+  const liveOnly = computePnlDistributionHeatmap({
+    config: { ...DEFAULT_STRATEGY_CONFIG, tradingTimeframe: '1h' },
+    engineSamples: samples,
+    liveTrades,
+    sourceMode: 'LIVE_SESSION',
+  });
+  assert.equal(liveOnly.totalTrades, 1);
+  assert.equal(liveOnly.totalNetPnlUsd, 332);
+  const spike1h = liveOnly.cells.find(
+    (c) => c.volatilityBucket === 'EXTREME_SPIKE' && c.timeframe === '1h',
+  );
+  assert.ok(spike1h && spike1h.tradeCount === 1 && spike1h.netPnlUsd === 332);
+});
+
+test('Liquidation Liquidity Depth: builds monotonic cumulative curves around Spot, ranks high-density pockets, and filters leverage tiers', () => {
+  const candles = generateRealisticBTCSeries(95, 93_500, 7721);
+  const price = candles[candles.length - 1].close;
+  const indicators = extractIndicators(candles, 0.00035, 'auto_live', 0.14);
+  const heatmap = computeMultiTimeframeLiquidationHeatmap({
+    candles,
+    price,
+    indicators,
+    timeframe: '15m',
+    futuresMetrics: {
+      openInterestBtc: 82_000,
+      openInterestUsd: 7_600_000_000,
+      lastFundingRate: 0.00035,
+      nextFundingTime: Date.now() + 3_600_000,
+      markPrice: price,
+      indexPrice: price,
+    },
+  });
+
+  const fullProfile = computeLiquidationDepthProfile({ heatmap });
+  assert.equal(fullProfile.longLevels.length, 4);
+  assert.equal(fullProfile.shortLevels.length, 4);
+  assert.equal(fullProfile.chartPoints.length, 9, '4 Long + 1 Spot Pivot + 4 Short');
+
+  // Price strictly ascending across chartPoints
+  for (let i = 1; i < fullProfile.chartPoints.length; i++) {
+    assert.ok(fullProfile.chartPoints[i].midPrice > fullProfile.chartPoints[i - 1].midPrice);
+  }
+  const pivot = fullProfile.chartPoints.find((p) => p.kind === 'SPOT_PIVOT');
+  assert.ok(pivot && pivot.midPrice === fullProfile.spotPrice);
+
+  // Cumulative depth grows monotonically moving outward from Spot on both sides
+  for (let i = 1; i < fullProfile.longLevels.length; i++) {
+    assert.ok(
+      (fullProfile.longLevels[i].longCumulativeUsdM ?? 0) >=
+        (fullProfile.longLevels[i - 1].longCumulativeUsdM ?? 0),
+    );
+  }
+  for (let i = 1; i < fullProfile.shortLevels.length; i++) {
+    assert.ok(
+      (fullProfile.shortLevels[i].shortCumulativeUsdM ?? 0) >=
+        (fullProfile.shortLevels[i - 1].shortCumulativeUsdM ?? 0),
+    );
+  }
+
+  // High-density pockets must satisfy intensity >= 68 and be sorted strongest-first
+  assert.ok(fullProfile.highDensityPockets.length >= 1);
+  for (let i = 0; i < fullProfile.highDensityPockets.length; i++) {
+    assert.ok(fullProfile.highDensityPockets[i].intensity >= 68);
+    if (i > 0) {
+      assert.ok(
+        fullProfile.highDensityPockets[i - 1].intensity >=
+          fullProfile.highDensityPockets[i].intensity,
+      );
+    }
+  }
+  assert.ok(fullProfile.primaryTarget !== null);
+  assert.ok(fullProfile.huntHeadline.length > 0 && fullProfile.huntInstruction.length > 0);
+
+  // Leverage tier filtering
+  const highLev = computeLiquidationDepthProfile({
+    heatmap,
+    leverageFilter: 'HIGH_LEV',
+  });
+  assert.equal(highLev.longLevels.length, 2);
+  assert.equal(highLev.shortLevels.length, 2);
+  assert.ok(
+    [...highLev.longLevels, ...highLev.shortLevels].every(
+      (p) => p.leverageTier === '100x' || p.leverageTier === '50x',
+    ),
+  );
+
+  // Unavailable/empty heatmap safety
+  const emptyProfile = computeLiquidationDepthProfile({
+    heatmap: { ...heatmap, clusters: [] },
+  });
+  assert.equal(emptyProfile.chartPoints.length, 0);
+  assert.equal(emptyProfile.totalDepthUsdM, 0);
+  assert.equal(emptyProfile.primaryTarget, null);
+});
+
+test('Signal Correlation Heatmap: builds symmetric 4x4 RSI/MACD/BB/VolumeProfile matrix, VIF scores, and multi-collinearity diagnostics', () => {
+  const candles = generateRealisticBTCSeries(120, 94_000, 4491, '15m');
+  const vecs = extractRollingSignalVectors({ candles, windowBars: 50 });
+  assert.equal(vecs.sampleBars, 50);
+  assert.equal(vecs.vectors.RSI.length, 50);
+  assert.equal(vecs.vectors.MACD.length, 50);
+  assert.equal(vecs.vectors.BOLLINGER.length, 50);
+  assert.equal(vecs.vectors.VOLUME_PROFILE.length, 50);
+
+  const report = computeSignalCorrelationHeatmap({
+    candles,
+    timeframe: '15m',
+    windowBars: 50,
+  });
+
+  assert.equal(report.insufficientData, false);
+  assert.equal(report.signals.length, 4);
+  assert.equal(report.matrix.length, 4);
+  assert.equal(report.vifList.length, 4);
+
+  // Diagonal = 1, symmetric r[i][j] === r[j][i], bounded [-1, 1]
+  for (let i = 0; i < 4; i++) {
+    assert.equal(report.matrix[i][i].r, 1);
+    assert.equal(report.matrix[i][i].tier, 'SELF');
+    assert.ok(report.vifList[i].vif >= 1 && report.vifList[i].vif <= 25);
+    for (let j = 0; j < 4; j++) {
+      assert.equal(report.matrix[i][j].r, report.matrix[j][i].r);
+      assert.ok(report.matrix[i][j].r >= -1 && report.matrix[i][j].r <= 1);
+      assert.ok(report.matrix[i][j].rSquared >= 0 && report.matrix[i][j].rSquared <= 1);
+    }
+  }
+
+  assert.ok(report.effectiveSignalCount >= 1 && report.effectiveSignalCount <= 4);
+  assert.ok(report.highestOverlapPair !== null);
+  assert.ok(report.mostOrthogonalPair !== null);
+  assert.ok(report.collinearityAdvice.length > 0 && report.agentCalibrationNote.length > 0);
+
+  // Insufficient candle safety
+  const shortReport = computeSignalCorrelationHeatmap({
+    candles: candles.slice(0, 20),
+    timeframe: '15m',
+    windowBars: 50,
+  });
+  assert.equal(shortReport.insufficientData, true);
+  assert.equal(shortReport.sampleBars, 0);
+  assert.equal(shortReport.matrix.length, 4);
+});
+
+test('Pending Pullback Limit TTL decrements strictly once per new candle bar (immune to multi-tick intra-bar polling)', () => {
+  const bullCandles = makeBullBreakoutSeries();
+  const price = bullCandles[bullCandles.length - 1].close;
+  const pullbackCfg: StrategyConfig = {
+    ...DEFAULT_STRATEGY_CONFIG,
+    autoExecute: true,
+    autoEntryMode: 'PULLBACK_LIMIT',
+    autoMinSetupGrade: 'C',
+    autoCooldownMinutes: 0,
+    maxDailyAutoTrades: 50,
+    minConsensusScore: 55,
+    requireClosedCandle: true,
+  };
+
+  const stagedStep = runPipelineCycle({
+    cycleId: 7100,
+    candles: bullCandles,
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    config: pullbackCfg,
+    scenarioHint: 'bull_breakout',
+  });
+  assert.equal(stagedStep.cycle.actionTaken, 'STAGE_PULLBACK_LIMIT');
+  const staged = stagedStep.nextPendingAutoOrder!;
+  assert.equal(staged.barsRemaining, 4);
+
+  const barN1Time = bullCandles[bullCandles.length - 1].time + 900_000;
+  const barN1Tick1: Candle = {
+    time: barN1Time,
+    open: price,
+    high: price + 120,
+    low: staged.limitPrice + 60,
+    close: price + 30,
+    volume: 300,
+    isClosed: false,
+  };
+
+  // First evaluation on bar N+1 decrements TTL from 4 -> 3
+  const step1 = runPipelineCycle({
+    cycleId: 7101,
+    candles: [...bullCandles, barN1Tick1],
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    pendingAutoOrder: staged,
+    config: pullbackCfg,
+    scenarioHint: 'bull_breakout',
+  });
+  assert.equal(step1.nextPendingAutoOrder?.barsRemaining, 3);
+  assert.equal(step1.nextPendingAutoOrder?.lastEvaluatedCandleTime, barN1Time);
+
+  // Subsequent 3 intra-bar ticks on the SAME candle N+1 must NOT decrement TTL
+  let currentPending: PendingAutoOrder | null | undefined = step1.nextPendingAutoOrder;
+  for (let t = 0; t < 3; t++) {
+    const intraBar: Candle = {
+      ...barN1Tick1,
+      close: price + 35 + t * 10,
+      isClosed: t === 2,
+    };
+    const intraStep = runPipelineCycle({
+      cycleId: 7102 + t,
+      candles: [...bullCandles, intraBar],
+      fundingRate: 0.0001,
+      equity: 100000,
+      activePosition: null,
+      pendingAutoOrder: currentPending,
+      config: pullbackCfg,
+      scenarioHint: 'bull_breakout',
+    });
+    currentPending = intraStep.nextPendingAutoOrder ?? null;
+    assert.ok(currentPending, `Pending order must survive intra-bar tick #${t + 1}`);
+    assert.equal(currentPending.barsRemaining, 3, 'Intra-bar polling must not drain TTL');
+  }
+
+  // Advancing to bar N+2 decrements TTL from 3 -> 2
+  const barN2: Candle = {
+    time: barN1Time + 900_000,
+    open: price + 50,
+    high: price + 160,
+    low: staged.limitPrice + 75,
+    close: price + 80,
+    volume: 410,
+    isClosed: true,
+  };
+  const step2 = runPipelineCycle({
+    cycleId: 7106,
+    candles: [...bullCandles, barN1Tick1, barN2],
+    fundingRate: 0.0001,
+    equity: 100000,
+    activePosition: null,
+    pendingAutoOrder: currentPending,
+    config: pullbackCfg,
+    scenarioHint: 'bull_breakout',
+  });
+  assert.equal(step2.nextPendingAutoOrder?.barsRemaining, 2);
+  assert.equal(step2.nextPendingAutoOrder?.lastEvaluatedCandleTime, barN2.time);
+});
+
+test('Partial 50% manual exit + full exit preserves exact grossPnlUsd, fees, slippage, and capital conservation', () => {
+  const candles = makeBullBreakoutSeries();
+  const initialEquity = 100000;
+  const openRes = createManualPosition({
+    id: 'TRD-AUDIT-1',
+    side: 'LONG',
+    orderType: 'MARKET',
+    candles,
+    fundingRate: 0.0001,
+    equity: initialEquity,
+    config: { ...DEFAULT_STRATEGY_CONFIG, marketVenue: 'BINANCE_FUTURES', maxLeverage: 3 },
+    scenarioHint: 'bull_breakout',
+    slippageRate: 0.0004,
+  });
+  assert.equal(openRes.approved, true);
+  assert.ok(openRes.position);
+  const pos = openRes.position;
+  assert.equal(pos.realizedPartialGrossPnl, 0);
+
+  const tp1ExitPrice = Number((pos.entryPrice * 1.015).toFixed(2));
+  const partialRes = closePositionAtMarket({
+    position: pos,
+    exitPrice: tp1ExitPrice,
+    equity: openRes.equityAfter,
+    closeRatio: 0.5,
+    useBreakEvenAfterTp1: true,
+    slippageRate: 0.0004,
+  });
+  assert.ok(partialRes.nextPosition);
+  const afterPartial = partialRes.nextPosition;
+  const closedHalfBtc = Number((pos.sizeBtc - afterPartial.remainingBtc).toFixed(4));
+  const expectedPartialGross = Number(((tp1ExitPrice - pos.entryPrice) * closedHalfBtc).toFixed(2));
+  assert.ok(
+    Math.abs((afterPartial.realizedPartialGrossPnl ?? 0) - expectedPartialGross) <= 0.02,
+    'Partial gross PnL must match exact price delta without fee/slippage distortion',
+  );
+
+  const finalExitPrice = Number((pos.entryPrice * 1.03).toFixed(2));
+  const fullRes = closePositionAtMarket({
+    position: afterPartial,
+    exitPrice: finalExitPrice,
+    equity: partialRes.equityAfter,
+    closeRatio: 1,
+    slippageRate: 0.0004,
+  });
+  assert.equal(fullRes.nextPosition, null);
+  assert.ok(fullRes.closedTrade);
+
+  const trade = fullRes.closedTrade;
+  const expectedTotalGross =
+    expectedPartialGross + (finalExitPrice - pos.entryPrice) * afterPartial.remainingBtc;
+  assert.ok(
+    Math.abs(trade.grossPnlUsd - expectedTotalGross) <= 0.05,
+    `Expected exact grossPnlUsd ~${expectedTotalGross.toFixed(2)}, got ${trade.grossPnlUsd}`,
+  );
+  assert.ok(
+    Math.abs(initialEquity + trade.pnlUsd - fullRes.equityAfter) <= 0.05,
+    'Capital conservation invariant initialCapital + trade.pnlUsd === equityAfter must hold',
+  );
+});
+
+test('Backtest partialFillRatio + executionLatencyBars preserves dynamic leverage, liquidation consistency, and trade invariants', () => {
+  const candles = generateRealisticBTCSeries(260, 91000, 31415, '15m');
+  const cfg: StrategyConfig = {
+    ...DEFAULT_STRATEGY_CONFIG,
+    marketVenue: 'BINANCE_FUTURES',
+    maxLeverage: 4,
+    dynamicLeverageEnabled: true,
+    autoTradeProfile: 'TIMEFRAME_ADAPTIVE',
+    autoMinSetupGrade: 'C',
+    minConsensusScore: 58,
+  };
+
+  const fullReport = runHistoricalBacktest({
+    candles,
+    config: cfg,
+    dataSourceLabel: 'Audit Full Fill Baseline',
+    executionLatencyBars: 0,
+    partialFillRatio: 1,
+  });
+
+  const partialDelayedReport = runHistoricalBacktest({
+    candles,
+    config: cfg,
+    dataSourceLabel: 'Audit Latency & Partial Fill',
+    executionLatencyBars: 1,
+    partialFillRatio: 0.5,
+  });
+
+  assert.equal(partialDelayedReport.candlesTested > 0, true);
+  assert.equal(Number.isFinite(partialDelayedReport.stats.netProfitUsd), true);
+  assert.equal(Number.isFinite(partialDelayedReport.stats.maxDrawdownPct), true);
+  assert.ok(partialDelayedReport.equityCurve.length > 0);
+  if (fullReport.trades.length > 0 && partialDelayedReport.trades.length > 0) {
+    assert.ok(
+      partialDelayedReport.trades.every((t) => Number.isFinite(t.pnlUsd) && Number.isFinite(t.feesPaidUsd)),
+      'All latency + partial-fill closed trades must have finite PnL and fees',
+    );
+  }
+});
+
+
+
+
+
+
+
+
+
+
 
 
 

@@ -1,3 +1,14 @@
+import {
+  computeRealTimeVolatilityIndex,
+  type RealTimeVolatilityIndexReport,
+} from '../engine/volatilityIndex';
+import {
+  buildDeterministicMultiAssetSeries,
+  computeCorrelationMatrix,
+  DEFAULT_CORRELATION_PAIRS,
+  type CorrelationMatrixReport,
+  type CorrelationPairSpec,
+} from '../engine/correlationMatrix';
 import { computeEMA, computeRSI, getTimeframeMeta, sanitizeCandles } from '../engine/indicators';
 import type {
   Candle,
@@ -385,6 +396,7 @@ export class MarketDataHub {
   }
 
   private classifyDataStatus(
+    venue: MarketVenue,
     status: FeedHealthStatus,
     source: MarketFeedSource,
     orderbookSource: 'EXCHANGE_DEPTH' | 'UNAVAILABLE',
@@ -398,7 +410,7 @@ export class MarketDataHub {
       return { dataStatus: 'SIMULATED_DATA', qualityFlags: ['SIMULATED_FEED'] };
     }
     if (orderbookSource === 'UNAVAILABLE') flags.push('ORDERBOOK_UNAVAILABLE');
-    if (this.getAggTradeDelta(source.includes('futures') ? 'BINANCE_FUTURES' : 'BINANCE_SPOT') === null) {
+    if (this.getAggTradeDelta(venue) === null) {
       flags.push('AGGTRADE_WARMING_UP');
     }
     if (status === 'STALE' || status === 'DISCONNECTED') {
@@ -421,7 +433,7 @@ export class MarketDataHub {
     status: FeedHealthStatus,
   ): MarketMetadata {
     const meta = this.healthMeta[venue];
-    const classified = this.classifyDataStatus(status, source, orderbookSource, candlesCount);
+    const classified = this.classifyDataStatus(venue, status, source, orderbookSource, candlesCount);
     return {
       symbol: 'BTCUSDT',
       market_type: venue === 'BINANCE_FUTURES' ? 'FUTURES' : 'SPOT',
@@ -524,7 +536,7 @@ export class MarketDataHub {
       hasError: candlesCount < 60 && meta.lastError !== null,
       now,
     });
-    const classified = this.classifyDataStatus(status, source, orderbookSource, candlesCount);
+    const classified = this.classifyDataStatus(venue, status, source, orderbookSource, candlesCount);
     const streams = this.buildStreamHealth(venue, source, orderbookSource, now);
     if (streams.orderbook.status === 'STALE' && !classified.qualityFlags.includes('ORDERBOOK_STALE')) {
       classified.qualityFlags.push('ORDERBOOK_STALE');
@@ -1419,4 +1431,148 @@ export class MarketDataHub {
     }
     this.onTickCallbacks.clear();
   }
+}
+
+export async function fetchMultiAssetCorrelationMatrix(params: {
+  interval?: TimeframeKey;
+  lookbackBars?: number;
+  pairs?: readonly CorrelationPairSpec[];
+  fallbackCandles?: Candle[];
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  skipRemoteFetch?: boolean;
+}): Promise<CorrelationMatrixReport> {
+  const interval: TimeframeKey = params.interval ?? '15m';
+  const lookbackBars = Math.max(16, Math.min(200, Math.round(params.lookbackBars ?? 48)));
+  const pairs = [...(params.pairs ?? DEFAULT_CORRELATION_PAIRS)];
+  const fetchFn = params.fetchImpl ?? fetch;
+  const timeoutMs = params.timeoutMs ?? 1400;
+  const now = Date.now();
+
+  if (!params.skipRemoteFetch) {
+    const klineLimit = Math.min(500, lookbackBars + 4);
+    for (const host of SPOT_REST_HOSTS.slice(0, 2)) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const results = await Promise.all(
+          pairs.map(async (pair) => {
+            const resp = await fetchFn(
+              `${host}/api/v3/klines?symbol=${encodeURIComponent(pair.binanceSymbol)}&interval=${encodeURIComponent(interval)}&limit=${klineLimit}`,
+              { signal: controller.signal },
+            );
+            if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${pair.binanceSymbol}`);
+            const rows = (await resp.json()) as Array<Array<string | number>>;
+            const closes = extractClosedKlineCloses(rows, now);
+            return { symbol: pair.symbol, closes };
+          }),
+        );
+        clearTimeout(timer);
+
+        const seriesBySymbol: Record<string, number[]> = {};
+        let validCount = 0;
+        for (const item of results) {
+          if (item.closes.length >= 10) {
+            seriesBySymbol[item.symbol] = item.closes;
+            validCount += 1;
+          }
+        }
+        if (validCount >= Math.min(3, pairs.length) && (seriesBySymbol[pairs[0].symbol]?.length ?? 0) >= 10) {
+          return computeCorrelationMatrix({
+            seriesBySymbol,
+            pairs,
+            timeframe: interval,
+            lookbackBars,
+            dataStatus: 'EXCHANGE_KLINES',
+            sourceLabel: `Binance Spot Klines (${host.replace('https://', '')})`,
+            updatedAt: now,
+          });
+        }
+      } catch {
+        clearTimeout(timer);
+        // Try next REST host or cleanly fall back to deterministic BTC-seeded multi-asset model
+      }
+    }
+  }
+
+  const fallbackSeries = buildDeterministicMultiAssetSeries({
+    baseCandles: params.fallbackCandles,
+    lookbackBars,
+    timeframe: interval,
+  });
+
+  return computeCorrelationMatrix({
+    seriesBySymbol: fallbackSeries,
+    pairs,
+    timeframe: interval,
+    lookbackBars,
+    dataStatus: 'SIMULATED_MODEL',
+    sourceLabel: 'Mô hình Tương quan BTC-Seeded (Offline Fallback)',
+    updatedAt: now,
+  });
+}
+
+export async function fetchRealTimeVolatilityIndex(params: {
+  venue?: MarketVenue;
+  autoAdjustEnabled?: boolean;
+  slAtrMult?: number;
+  effectiveMinRr?: number;
+  currentAtr14?: number;
+  timeframe?: TimeframeKey;
+  fallbackCandles?: Candle[];
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  skipRemoteFetch?: boolean;
+}): Promise<RealTimeVolatilityIndexReport> {
+  const venue: MarketVenue = params.venue ?? 'BINANCE_SPOT';
+  const fetchFn = params.fetchImpl ?? fetch;
+  const timeoutMs = params.timeoutMs ?? 1400;
+  const now = Date.now();
+
+  if (!params.skipRemoteFetch) {
+    const hosts = venue === 'BINANCE_FUTURES' ? FUTURES_REST_HOSTS : SPOT_REST_HOSTS.slice(0, 2);
+    const endpoint = venue === 'BINANCE_FUTURES' ? '/fapi/v1/klines' : '/api/v3/klines';
+    for (const host of hosts) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const resp = await fetchFn(
+          `${host}${endpoint}?symbol=BTCUSDT&interval=1m&limit=75`,
+          { signal: controller.signal },
+        );
+        clearTimeout(timer);
+        if (!resp.ok) continue;
+        const rows = (await resp.json()) as Array<Array<string | number>>;
+        const candles1m = parseBinanceKlineRows(rows, 60_000);
+        if (candles1m.length >= 20) {
+          return computeRealTimeVolatilityIndex({
+            candles1m,
+            fallbackCandles: params.fallbackCandles,
+            dataStatus: 'EXCHANGE_1M_KLINES',
+            sourceLabel: `Binance 1m Klines (${host.replace('https://', '')})`,
+            autoAdjustEnabled: params.autoAdjustEnabled,
+            slAtrMult: params.slAtrMult,
+            effectiveMinRr: params.effectiveMinRr,
+            currentAtr14: params.currentAtr14,
+            timeframe: params.timeframe,
+            now,
+          });
+        }
+      } catch {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  return computeRealTimeVolatilityIndex({
+    fallbackCandles: params.fallbackCandles,
+    dataStatus: 'CANDLE_PROXY',
+    sourceLabel: 'Chuỗi Nến Phiên (Offline Fallback)',
+    autoAdjustEnabled: params.autoAdjustEnabled,
+    slAtrMult: params.slAtrMult,
+    effectiveMinRr: params.effectiveMinRr,
+    currentAtr14: params.currentAtr14,
+    timeframe: params.timeframe,
+    now,
+  });
 }

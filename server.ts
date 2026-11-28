@@ -2,7 +2,20 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_STRATEGY_CONFIG } from './src/engine/multiAgentEngine';
+import {
+  DEFAULT_STRATEGY_CONFIG,
+  resolveEffectiveAutoStrategy,
+} from './src/engine/multiAgentEngine';
+import {
+  createInitialRiskAccountState,
+  rolloverRiskPeriods,
+} from './src/engine/riskManager';
+import { computeATR } from './src/engine/indicators';
+import {
+  buildMultiTimeframeVolatilitySamples,
+  resolvePnlHeatmapTimeframes,
+  type PnlHeatmapTradeSample,
+} from './src/engine/pnlDistributionHeatmap';
 import type {
   AutoEntryMode,
   AutoTradeProfile,
@@ -35,7 +48,11 @@ import {
   type RequestWithContext,
 } from './src/server/auth';
 import { generateGeminiQuantAdvisory } from './src/server/geminiAdvisor';
-import { MarketDataHub } from './src/server/marketDataService';
+import {
+  fetchMultiAssetCorrelationMatrix,
+  fetchRealTimeVolatilityIndex,
+  MarketDataHub,
+} from './src/server/marketDataService';
 import { QuantRepository } from './src/server/repository';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -113,6 +130,10 @@ function sanitizeConfigInput(raw: unknown, base: StrategyConfig): StrategyConfig
       typeof r.enableTrailingStopAfterTp1 === 'boolean'
         ? r.enableTrailingStopAfterTp1
         : base.enableTrailingStopAfterTp1,
+    autoAdjustSlTpByVolatility:
+      typeof r.autoAdjustSlTpByVolatility === 'boolean'
+        ? r.autoAdjustSlTpByVolatility
+        : (base.autoAdjustSlTpByVolatility ?? true),
     autoCooldownMinutes: Math.round(
       clamp(r.autoCooldownMinutes, 0, 240, base.autoCooldownMinutes),
     ),
@@ -315,7 +336,7 @@ export function createQuantServerApp(options?: {
           : snap?.fundingRate !== null && snap?.fundingRate !== undefined
             ? { status: 'HEALTHY', detail: `Funding ${(snap.fundingRate * 100).toFixed(4)}%` }
             : { status: feedsEnabled ? 'DEGRADED' : 'STANDBY', detail: 'Chờ dữ liệu MarkPrice/Funding' },
-      agentEngine: { status: 'HEALTHY', detail: 'Hội đồng 6 Agent & Phản biện sẵn sàng' },
+      agentEngine: { status: 'HEALTHY', detail: 'Hội đồng 8 Agents & Phản biện sẵn sàng' },
       riskEngine: acc.emergencyStopActive
         ? { status: 'DEGRADED', detail: 'Kill Switch đang khóa mở lệnh mới' }
         : { status: 'HEALTHY', detail: 'Khiên VETO & Circuit Breakers đang hoạt động' },
@@ -499,6 +520,149 @@ export function createQuantServerApp(options?: {
     }
   });
 
+  // Cross-Pair Correlation Matrix (BTC/USDT vs ETH/USDT, SOL/USDT, BNB/USDT, XRP/USDT)
+  const correlationCache = new Map<
+    string,
+    { expiresAt: number; report: Awaited<ReturnType<typeof fetchMultiAssetCorrelationMatrix>> }
+  >();
+  app.get('/api/market/correlations', async (req, res) => {
+    const reqInterval = String(req.query.interval || marketHub.getTimeframe() || '15m') as TimeframeKey;
+    const interval: TimeframeKey = VALID_INTERVALS.has(reqInterval) ? reqInterval : '15m';
+    const rawWindow = Number(req.query.window || 48);
+    const lookbackBars = Number.isFinite(rawWindow)
+      ? Math.max(16, Math.min(200, Math.round(rawWindow)))
+      : 48;
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const cacheKey = `${interval}:${lookbackBars}`;
+    const cached = correlationCache.get(cacheKey);
+    if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+      res.json({ ok: true, cached: true, report: cached.report });
+      return;
+    }
+
+    const activeSnap =
+      marketHub.getSnapshot(marketHub.getVenue()) ??
+      marketHub.getSnapshot('BINANCE_SPOT') ??
+      marketHub.getSnapshot('BINANCE_FUTURES');
+
+    try {
+      const report = await fetchMultiAssetCorrelationMatrix({
+        interval,
+        lookbackBars,
+        fallbackCandles: activeSnap?.candles,
+        skipRemoteFetch: !feedsEnabled,
+      });
+      correlationCache.set(cacheKey, {
+        expiresAt: Date.now() + 15_000,
+        report,
+      });
+      res.json({ ok: true, cached: false, report });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to compute cross-pair correlations',
+      });
+    }
+  });
+
+  // Real-time 1-Hour Volatility Index & Adaptive SL/TP Telemetry
+  const volatilityCache = new Map<
+    string,
+    { expiresAt: number; report: Awaited<ReturnType<typeof fetchRealTimeVolatilityIndex>> }
+  >();
+  app.get('/api/market/volatility-index', async (req, res) => {
+    const currentCfg = repo.getConfig();
+    const reqVenue = String(req.query.venue || currentCfg.marketVenue || 'BINANCE_SPOT') as MarketVenue;
+    const venue: MarketVenue = VALID_VENUES.has(reqVenue) ? reqVenue : currentCfg.marketVenue;
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const effective = resolveEffectiveAutoStrategy(currentCfg);
+    const autoAdjustEnabled = currentCfg.autoAdjustSlTpByVolatility !== false;
+    const cacheKey = `${venue}:${currentCfg.tradingTimeframe}:${autoAdjustEnabled ? '1' : '0'}:${effective.slAtrMult}:${effective.effectiveMinRr}`;
+
+    const cached = volatilityCache.get(cacheKey);
+    if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+      res.json({ ok: true, cached: true, report: cached.report });
+      return;
+    }
+
+    const activeSnap =
+      marketHub.getSnapshot(venue) ??
+      marketHub.getSnapshot('BINANCE_SPOT') ??
+      marketHub.getSnapshot('BINANCE_FUTURES');
+    const snapCandles = activeSnap?.candles ?? [];
+    const currentAtr14 = snapCandles.length >= 16 ? computeATR(snapCandles, 14) : undefined;
+
+    try {
+      const report = await fetchRealTimeVolatilityIndex({
+        venue,
+        autoAdjustEnabled,
+        slAtrMult: effective.slAtrMult,
+        effectiveMinRr: effective.effectiveMinRr,
+        currentAtr14,
+        timeframe: currentCfg.tradingTimeframe,
+        fallbackCandles: snapCandles,
+        skipRemoteFetch: !feedsEnabled,
+      });
+      volatilityCache.set(cacheKey, {
+        expiresAt: Date.now() + 10_000,
+        report,
+      });
+      res.json({ ok: true, cached: false, report });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to compute 1H volatility index',
+      });
+    }
+  });
+
+  // Multi-Timeframe x Volatility PnL Distribution Ledger (cached per venue & timeframe set)
+  const pnlDistributionCache = new Map<
+    string,
+    { expiresAt: number; samples: PnlHeatmapTradeSample[] }
+  >();
+  app.get('/api/market/pnl-distribution', (req, res) => {
+    const currentCfg = repo.getConfig();
+    const reqVenue = String(req.query.venue || currentCfg.marketVenue || 'BINANCE_SPOT') as MarketVenue;
+    const venue: MarketVenue = VALID_VENUES.has(reqVenue) ? reqVenue : currentCfg.marketVenue;
+    const reqTf = String(req.query.activeTf || currentCfg.tradingTimeframe || '15m') as TimeframeKey;
+    const activeTf: TimeframeKey = VALID_INTERVALS.has(reqTf) ? reqTf : currentCfg.tradingTimeframe;
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+
+    const timeframes = resolvePnlHeatmapTimeframes(activeTf);
+    const activeSnap =
+      marketHub.getSnapshot(venue) ??
+      marketHub.getSnapshot('BINANCE_SPOT') ??
+      marketHub.getSnapshot('BINANCE_FUTURES');
+    const anchorPrice = activeSnap?.price && activeSnap.price > 1000 ? activeSnap.price : 95_000;
+    const anchorBucket = Math.round(anchorPrice / 2500) * 2500;
+    const cacheKey = `${venue}:${timeframes.join(',')}:${anchorBucket}`;
+
+    const cached = pnlDistributionCache.get(cacheKey);
+    if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+      res.json({ ok: true, cached: true, venue, timeframes, samples: cached.samples });
+      return;
+    }
+
+    try {
+      const samples = buildMultiTimeframeVolatilitySamples({
+        venue,
+        timeframes,
+        anchorPrice,
+      });
+      pnlDistributionCache.set(cacheKey, {
+        expiresAt: Date.now() + 120_000,
+        samples,
+      });
+      res.json({ ok: true, cached: false, venue, timeframes, samples });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to compute PnL distribution samples',
+      });
+    }
+  });
+
   // Real-time Server-Sent Events Stream (with max client limit)
   const MAX_SSE_CLIENTS = 50;
   const sseClients = new Set<express.Response>();
@@ -624,6 +788,20 @@ export function createQuantServerApp(options?: {
     const current = repo.getConfig();
     const sanitized = sanitizeConfigInput(req.body, current);
     repo.saveConfig(sanitized);
+    let syncedAccountState: RiskAccountState | undefined;
+    if (
+      sanitized.initialCapital !== current.initialCapital &&
+      repo.getTrades(1).length === 0 &&
+      !repo.getActivePosition() &&
+      executor.getPaperReconciliation().openLimitOrdersCount === 0
+    ) {
+      const prevAcc = repo.getAccountState();
+      syncedAccountState = {
+        ...createInitialRiskAccountState(sanitized.initialCapital),
+        emergencyStopActive: prevAcc.emergencyStopActive,
+      };
+      repo.saveAccountState(syncedAccountState);
+    }
     const venueChanged = sanitized.marketVenue !== marketHub.getVenue();
     if (venueChanged) {
       marketHub.setVenue(sanitized.marketVenue);
@@ -639,7 +817,7 @@ export function createQuantServerApp(options?: {
       'CONFIG',
       `[${req.correlationId ?? '-'}] Updated strategy config (exchange=${sanitized.exchangeId ?? 'binance'}, venue=${sanitized.marketVenue}, tf=${sanitized.tradingTimeframe}, auto=${sanitized.autoExecute}/${sanitized.autoTradeProfile}, mode=${sanitized.executionMode}, sizing=${sanitized.sizingMethod} ${sanitized.riskPerTradePct}%)`,
     );
-    res.json({ ok: true, config: sanitized });
+    res.json({ ok: true, config: sanitized, ...(syncedAccountState ? { accountState: syncedAccountState } : {}) });
   });
 
   app.post('/api/state/sync', requireOperatorAuth, postLimiter, (req: RequestWithContext, res) => {
@@ -766,7 +944,11 @@ export function createQuantServerApp(options?: {
     }
 
     const cfg = repo.getConfig();
-    const acc = repo.getAccountState();
+    const rawAcc = repo.getAccountState();
+    const acc = rolloverRiskPeriods(rawAcc, rawAcc.equity, Date.now());
+    if (acc.lastDayKey !== rawAcc.lastDayKey || acc.lastWeekKey !== rawAcc.lastWeekKey) {
+      repo.saveAccountState(acc);
+    }
     const mode: ExecutionMode = body.mode && VALID_MODES.has(body.mode) ? body.mode : cfg.executionMode;
     const venue: MarketVenue =
       body.venue && VALID_VENUES.has(body.venue) ? body.venue : cfg.marketVenue;
